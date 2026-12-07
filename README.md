@@ -114,4 +114,4 @@ Patch-row `config:` values (all optional):
 
 `pnpm selfcheck` asserts the naming, TTL clamping, rootless-safety, recipe,
 and packaging rules, and exercises the committed `lib/` artifact. CI runs it
-on Node 22 and 24.
+on Node 24.
