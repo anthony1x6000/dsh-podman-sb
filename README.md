@@ -11,6 +11,9 @@ distro containers from a go-to catalog (or any image ref — ghcr, quay, …),
 run one-shot commands, keep tmux sessions alive inside the container, copy
 files, and read host resources before provisioning anything heavy.
 
+Runtime dependencies track DeepSeek Harness 0.3.0-rc.2, and the peer ranges
+accept both 0.2.1-rc.2 and 0.3.0-rc.2.
+
 ## Tools
 
 | Tool | Role |
