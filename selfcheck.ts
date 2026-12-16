@@ -4,6 +4,7 @@ import assert from 'node:assert'
 import { readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import semver from 'semver'
 import {
   CATALOG,
   DEFAULT_TTL_MINUTES,
@@ -242,6 +243,7 @@ const manifest = JSON.parse(readFileSync(join(import.meta.dirname, 'package.json
   name: string
   files: string[]
   dependencies: Record<string, string>
+  peerDependencies?: Record<string, string>
   dsh?: { bundle?: { patch?: string } }
 }
 assert.strictEqual(manifest.name, 'dsh-podman-sb', 'package name is the module row reference')
@@ -253,10 +255,18 @@ for (const shipped of [patchRel.replace(/^\.\//u, ''), 'lib/index.js', 'recipes'
 }
 assert(patch.includes(`name: '${manifest.name}'`), 'bundle layer must reference the module by package name')
 assert(!patch.includes('./index.ts'), 'bundle layer must not reference source paths')
-for (const dep of ['@deepseek-ai/dsh-tools', '@deepseek-ai/cordis', '@deepseek-ai/dsh-util-values']) {
+const DSH_RUNTIME = '0.3.0-rc.2'
+for (const dep of ['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-tools', '@deepseek-ai/cordis', '@deepseek-ai/dsh-util-values']) {
   assert.ok(manifest.dependencies[dep], `runtime import ${dep} must be a dependency`)
   assert.ok(!/[~^]/u.test(manifest.dependencies[dep]), `dependency ${dep} must be exact-pinned (no drift for git installs)`)
   assert.ok((manifest.peerDependencies ?? {})[dep], `peer declaration ${dep} engages the dsh compatibility gate`)
+}
+for (const dep of ['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-util-values']) {
+  assert.strictEqual(manifest.dependencies[dep], DSH_RUNTIME, `dependency ${dep} tracks the supported DSH runtime`)
+  assert.ok(
+    semver.satisfies(DSH_RUNTIME, manifest.peerDependencies![dep], { includePrerelease: true }),
+    `peer ${dep} ${manifest.peerDependencies![dep]} must accept DSH ${DSH_RUNTIME}`,
+  )
 }
 
 // ── README opens with the install one-liner ─────────────────────────────────
