@@ -33,7 +33,7 @@ import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statfsSync, writeFileSync } from 'node:fs'
 import { homedir, cpus as osCpus, loadavg } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer } from 'node:net'
 import { promisify } from 'node:util'
@@ -286,7 +286,7 @@ const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,40}$/u
  */
 export function containerName(container?: string): string {
   const bare = container?.trim()
-  if (bare === undefined || bare.length === 0) return `${PREFIX}sb-${randomBytes(4).toString('hex')}`
+  if (bare === undefined || bare.length === 0) return `${PREFIX}${randomBytes(4).toString('hex')}`
   if (!NAME_PATTERN.test(bare)) {
     throw new PodmanSbError(
       `container name "${bare}" must be lowercase letters, digits, dashes (max 41 chars)`,
@@ -947,12 +947,25 @@ export function timerUnitBase(container: string): string {
 /** Credential subtrees never mount into a sandbox the model controls. */
 const DENIED_SUBTREES = ['.ssh', '.gnupg', '.aws', '.kube', '.docker', '.config/gh', '.config/podman']
 
-export function safeMount(hostPath: string, home: string, cwd: string): string | null {
+function allowedHostRoots(home: string, cwd: string): { homeRoot: string; cwdRoot: string; allowedRoots: string[] } {
   const homeRoot = realpathSync(home)
   // The workspace root only widens the allowance while it sits inside $HOME.
   const cwdRoot = resolve(cwd)
   const allowedRoots = [homeRoot]
   if (cwdRoot === homeRoot || cwdRoot.startsWith(homeRoot + '/')) allowedRoots.push(realpathSync(cwdRoot))
+  return { homeRoot, cwdRoot, allowedRoots }
+}
+
+function isUnderAllowedNoDenied(path: string, homeRoot: string, allowedRoots: readonly string[], allowHomeRoot = false): boolean {
+  const underAllowed = allowedRoots.some((root) => path === root || path.startsWith(root + '/'))
+  if (!underAllowed) return false
+  if (!allowHomeRoot && path === homeRoot) return false
+  const relative = path.startsWith(homeRoot + '/') ? path.slice(homeRoot.length + 1) : ''
+  return !DENIED_SUBTREES.some((denied) => relative === denied || relative.startsWith(denied + '/'))
+}
+
+export function safeMount(hostPath: string, home: string, cwd: string): string | null {
+  const { homeRoot, cwdRoot, allowedRoots } = allowedHostRoots(home, cwd)
   // Lexical resolve first, then the kernel's view: a symlink inside an allowed
   // root must not smuggle a target outside it (audit run-1).
   let real: string
@@ -961,12 +974,50 @@ export function safeMount(hostPath: string, home: string, cwd: string): string |
   } catch {
     return null
   }
-  const underAllowed = allowedRoots.some((root) => real === root || real.startsWith(root + '/'))
-  if (!underAllowed) return null
-  if (real === homeRoot) return null
-  const relative = real.startsWith(homeRoot + '/') ? real.slice(homeRoot.length + 1) : ''
-  if (DENIED_SUBTREES.some((denied) => relative === denied || relative.startsWith(denied + '/'))) return null
-  return real
+  return isUnderAllowedNoDenied(real, homeRoot, allowedRoots) ? real : null
+}
+
+/**
+ * Validate a host destination path for `podman_cp` (container → host).
+ * Unlike {@link safeMount}, allows a nonexistent leaf file/dir under an
+ * allowed existing ancestor, while still rejecting dangling symlinks, symlink
+ * escapes, and credential subtrees (even when not created yet).
+ */
+export function safeCopyDest(hostPath: string, home: string, cwd: string): string | null {
+  const { homeRoot, cwdRoot, allowedRoots } = allowedHostRoots(home, cwd)
+  const target = resolve(cwdRoot, hostPath)
+  try {
+    // Existing entry (including any dangling symlink): require realpath confinement.
+    lstatSync(target)
+    return safeMount(hostPath, home, cwd)
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return null
+  }
+  const tail: string[] = []
+  let cursor = target
+  while (true) {
+    const parent = dirname(cursor)
+    if (parent === cursor) return null
+    const segment = basename(cursor)
+    if (segment === '' || segment === '.' || segment === '..') return null
+    tail.unshift(segment)
+    cursor = parent
+    try {
+      lstatSync(cursor)
+      break
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return null
+    }
+  }
+  let realAncestor: string
+  try {
+    realAncestor = realpathSync(cursor)
+  } catch {
+    return null
+  }
+  if (!isUnderAllowedNoDenied(realAncestor, homeRoot, allowedRoots, true)) return null
+  const candidate = join(realAncestor, ...tail)
+  return isUnderAllowedNoDenied(candidate, homeRoot, allowedRoots) ? candidate : null
 }
 
 /**
@@ -1256,9 +1307,19 @@ export function recipeIndex(): RecipeRef[] {
     return []
   }
   return files.map((file) => {
+    const id = file.replace(/\.md$/u, '')
     const text = readFileSync(join(recipesDir(), file), 'utf8')
-    const title = text.split('\n').find((line) => line.startsWith('# '))?.slice(2).trim() ?? file
-    return { id: file.replace(/\.md$/u, ''), title }
+    const lines = text.split('\n')
+    const heading = lines.find((line) => line.startsWith('# '))?.slice(2).trim()
+    let title = heading && heading !== id ? heading : ''
+    if (title.length === 0) {
+      const summary = lines.find((line) => {
+        const trimmed = line.trim()
+        return trimmed.length > 0 && !trimmed.startsWith('#') && !trimmed.startsWith('```')
+      })?.trim() ?? ''
+      title = summary.length > 80 ? `${summary.slice(0, 77).trimEnd()}…` : summary
+    }
+    return { id, title: title.length > 0 ? title : file }
   })
 }
 
@@ -2505,7 +2566,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         const source = parseContainerSpec(spec.src)
         if (source === null) throw new PodmanSbError('source needs a managed CONTAINER:/abs/path form')
         if (source.name !== container) throw new PodmanSbError(`source names container "${source.name}", not "${container}"`)
-        const approved = safeMount(spec.dst, home, cwd)
+        const approved = safeCopyDest(spec.dst, home, cwd)
         if (approved === null) {
           throw new PodmanSbError(`host destination "${spec.dst}" must live under ${home} or ${cwd}, outside credential subtrees`)
         }
