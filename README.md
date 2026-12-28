@@ -34,7 +34,7 @@ accept both 0.2.1-rc.2 and 0.3.0-rc.2.
 ## Lifecycle
 
 Every container gets a TTL label, a state-ledger entry, and a transient
-`systemd --user` kill timer (`systemd-run --on-active` → `podman rm -tf`,
+`systemd --user` kill timer (`systemd-run --on-active` → `podman rm -f -t 0`,
 retried), so expiry survives a DSH crash — the boot sweep, a 60-second
 periodic sweep, and every mutating tool call re-arm lost timers and remove
 overdue containers. Default 30 minutes, hard cap 24 hours from creation.
@@ -100,6 +100,14 @@ automatically `statfs` the mounted `graphroot`.
 `alpine` (cli default), `debian` (desktop default), `ubuntu`, `fedora`,
 `arch`, `opensuse`. The two defaults are warm-pulled at boot; everything else
 pulls on first create, and `podman_images` shows what is already cached.
+
+Tagged local images are retained indefinitely to save bandwidth so agents can
+reuse them — Tier 1 prune only removes dangling untagged images
+(`podman image prune -f`, never `-a`) and build cache. Open **More → Settings →
+Podman** in the DSH Web GUI to view all local images, their automatic
+"last used" timestamps (updated automatically on pull, build, create, and run),
+and manually delete unused stale images. Images currently referenced by a
+container cannot be deleted from the UI.
 
 ## Recipes
 

@@ -4,8 +4,10 @@ import assert from 'node:assert'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import semver from 'semver'
 import {
+  BUILD_CACHE_PRUNE_ARGS,
   CATALOG,
   DEFAULT_DISK_EVICT_PERCENT,
   DEFAULT_DISK_NUKE_PERCENT,
@@ -13,8 +15,10 @@ import {
   DEFAULT_DISK_TARGET_PERCENT,
   DEFAULT_DISK_WARN_PERCENT,
   DEFAULT_TTL_MINUTES,
+  FORCE_RM_ARGS,
   HARDENED_PIDS_LIMIT,
   HARDENED_TMPFS,
+  IMAGE_PRUNE_ARGS,
   LABEL_MANAGED,
   MAX_TTL_MINUTES,
   PREFIX,
@@ -31,26 +35,34 @@ import {
   diskUsedPercent,
   effectiveExpiresAt,
   formatDiskPurgeBanner,
+  formatImageInventory,
+  formatSystemdOnActive,
   guideText,
   humanBytes,
   inject,
+  isAllowedImageRouteRequest,
   isPodmanSandboxFailure,
+  isValidImageId,
   loadRecipe,
   labelNumber,
   name,
+  normalizeImageId,
   normalizePsName,
   nukeIfDiskFull,
   ownsRow,
   parseContainerSpec,
+  parseImageTags,
   parseRwSizeBytes,
   pruneLedger,
   parseMeminfo,
   portSpec,
   reclaimIfDiskHigh,
   recipeIndex,
+  recordImageUsedInState,
   remainingMs,
   resolveConfig,
   resolveImage,
+  resolveImageLastUsedAt,
   resolveSessionCwd,
   safeMount,
   shouldNukeDisk,
@@ -601,6 +613,105 @@ const raceAfter = JSON.parse(readFileSync(raceStatePath, 'utf8')) as { container
 assert.strictEqual('dsh-sb-victim' in raceAfter.containers, false, 'removed container is deleted from state')
 assert.strictEqual('dsh-sb-newcomer' in raceAfter.containers, true, 'concurrently created container survives reclaim state write')
 
+// ── indefinite image retention, Podman 5.7 tags, and auto last-used tracking ─
+assert.ok(!IMAGE_PRUNE_ARGS.includes('-a') && !IMAGE_PRUNE_ARGS.includes('--all'), 'image prune must keep tagged images indefinitely')
+assert.ok(!BUILD_CACHE_PRUNE_ARGS.includes('-a') && !BUILD_CACHE_PRUNE_ARGS.includes('--all'), 'build-cache prune must keep tagged images indefinitely')
+assert.deepStrictEqual([...FORCE_RM_ARGS], ['rm', '-f', '-t', '0'], 'Podman 5.x requires separate -f and -t <sec> flags (not -tf)')
+assert.strictEqual(formatSystemdOnActive(1_800_000), '1800s', '30m TTL formats as 1800s, not 1800000 seconds')
+assert.strictEqual(formatSystemdOnActive(0), '1s')
+assert.strictEqual(formatSystemdOnActive(1500), '2s')
+
+assert.deepStrictEqual(
+  parseImageTags({ RepoTags: null, Names: ['docker.io/library/debian:bookworm-slim'] }),
+  ['docker.io/library/debian:bookworm-slim'],
+  'falls back to Names when Podman 5.7 sets RepoTags to null',
+)
+assert.deepStrictEqual(
+  parseImageTags({
+    RepoTags: ['localhost/audit:1', '<none>:<none>'],
+    Names: ['localhost/audit:1', 'localhost/audit:latest', ''],
+  }),
+  ['localhost/audit:1', 'localhost/audit:latest'],
+  'deduplicates tags and strips empty / <none>:<none> entries',
+)
+assert.deepStrictEqual(parseImageTags({ RepoTags: null, Names: null }), [])
+
+const fullId = 'e50d940e9d2c4d81e5b3506b2ed87bfc7e91267b36ff016eb4b4cb21c39a3331'
+assert.strictEqual(normalizeImageId(`sha256:${fullId.toUpperCase()}`), fullId)
+assert.strictEqual(normalizeImageId('e50d940e9d2c'), 'e50d940e9d2c')
+assert.strictEqual(normalizeImageId('--all'), undefined)
+assert.strictEqual(normalizeImageId('alpine:3.21'), undefined)
+assert.strictEqual(isValidImageId(`sha256:${fullId}`), true)
+assert.strictEqual(isValidImageId('e50d940e9d2c'), true)
+assert.strictEqual(isValidImageId('-f'), false)
+assert.strictEqual(isValidImageId('all'), false)
+assert.strictEqual(isValidImageId('abc123'), false)
+
+let imgState = recordImageUsedInState({ containers: {} }, `sha256:${fullId}`, ['docker.io/library/alpine:3.21'], 1_700_000_000_000)
+assert.strictEqual(resolveImageLastUsedAt(imgState, fullId, []), 1_700_000_000_000)
+assert.strictEqual(resolveImageLastUsedAt(imgState, undefined, ['docker.io/library/alpine:3.21']), 1_700_000_000_000)
+assert.strictEqual(resolveImageLastUsedAt(imgState, '000000000000', ['docker.io/library/unknown:latest']), null)
+// Older timestamp never overwrites a newer lastUsedAt.
+imgState = recordImageUsedInState(imgState, fullId, ['alpine:3.21'], 1_600_000_000_000)
+assert.strictEqual(resolveImageLastUsedAt(imgState, fullId, []), 1_700_000_000_000)
+// Newer timestamp advances and preserves prior refs.
+imgState = recordImageUsedInState(imgState, fullId, ['docker.io/library/alpine:latest'], 1_800_000_000_000)
+assert.strictEqual(resolveImageLastUsedAt(imgState, fullId, []), 1_800_000_000_000)
+assert.strictEqual(resolveImageLastUsedAt(imgState, undefined, ['docker.io/library/alpine:3.21']), 1_800_000_000_000)
+
+// pruneLedger keeps image history indefinitely even when old containers are dropped.
+const prunedWithImages = pruneLedger(
+  {
+    containers: {
+      'dsh-sb-ancient': { createdAt: 1_000, expiresAt: 2_000, memoryMb: 256 },
+    },
+    images: imgState.images,
+  },
+  Date.now(),
+)
+assert.deepStrictEqual(prunedWithImages.containers, {})
+assert.strictEqual(resolveImageLastUsedAt(prunedWithImages, fullId, []), 1_800_000_000_000)
+
+const inventory = formatImageInventory([
+  { Id: '1111111111111111111111111111111111111111111111111111111111111111', RepoTags: null, Names: ['docker.io/library/debian:bookworm-slim'], Size: 77_900_000, Containers: 0, Created: 1_797_552_000 },
+  { Id: fullId, RepoTags: null, Names: ['docker.io/library/alpine:3.21'], Size: 8_090_000, Containers: 1, Created: 1_793_901_643 },
+], prunedWithImages)
+assert.strictEqual(inventory.length, 2)
+assert.strictEqual(inventory[0].shortId, fullId.slice(0, 12), 'most recently used image sorts first')
+assert.strictEqual(inventory[0].primaryRef, 'docker.io/library/alpine:3.21')
+assert.strictEqual(inventory[0].lastUsedAt, 1_800_000_000_000)
+assert.strictEqual(inventory[0].containers, 1)
+assert.strictEqual(inventory[1].primaryRef, 'docker.io/library/debian:bookworm-slim')
+assert.strictEqual(inventory[1].lastUsedAt, null)
+
+// Settings API defense-in-depth same-origin checks.
+assert.strictEqual(isAllowedImageRouteRequest({ method: 'GET', headers: { host: '127.0.0.1:3080' } }), true)
+assert.strictEqual(isAllowedImageRouteRequest({ method: 'GET', headers: { host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site' } }), false)
+assert.strictEqual(isAllowedImageRouteRequest({ method: 'POST', headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' } }), true)
+assert.strictEqual(isAllowedImageRouteRequest({ method: 'POST', headers: { host: '127.0.0.1:3080', origin: 'https://evil.example' } }), false)
+
+// apply() keeps periodic sweep timer alive until effect disposal runs.
+const origSetInterval = globalThis.setInterval
+const origClearInterval = globalThis.clearInterval
+let clearedOnBoot = 0
+const fakeTimer = { unref() {} } as unknown as ReturnType<typeof setInterval>
+globalThis.setInterval = (() => fakeTimer) as unknown as typeof setInterval
+globalThis.clearInterval = (() => { clearedOnBoot += 1 }) as unknown as typeof clearInterval
+try {
+  apply(
+    {
+      tools: { register: () => () => {} },
+      systemPrompt: { section: () => () => {} },
+      effect: (fn: () => (() => void) | void) => fn(),
+    } as unknown as Parameters<typeof apply>[0],
+    { warmPull: false, containerCLI: '/nonexistent/podman-selfcheck', dataDir: join(fixture, 'sweep-effect') },
+  )
+  assert.strictEqual(clearedOnBoot, 0, 'periodic sweep interval must not be cleared immediately during apply()')
+} finally {
+  globalThis.setInterval = origSetInterval
+  globalThis.clearInterval = origClearInterval
+}
+
 
 // ── security: resource caps and output bounds (audit run-1) ─────────────────
 import { clampResources, truncateIo } from './index.ts'
@@ -638,15 +749,89 @@ const manifest = JSON.parse(readFileSync(join(import.meta.dirname, 'package.json
   files: string[]
   dependencies: Record<string, string>
   peerDependencies?: Record<string, string>
-  dsh?: { bundle?: { patch?: string } }
+  exports?: Record<string, unknown>
+  dsh?: { bundle?: { patch?: string }; client?: { platform?: string; inject?: string[] } }
 }
 assert.strictEqual(manifest.name, 'dsh-podman-sb', 'package name is the module row reference')
 const patchRel = manifest.dsh?.bundle?.patch
 assert(typeof patchRel === 'string' && patchRel.length > 0, 'package.json must declare dsh.bundle.patch')
 const patch = readFileSync(join(import.meta.dirname, patchRel), 'utf8')
-for (const shipped of [patchRel.replace(/^\.\//u, ''), 'lib/index.js', 'recipes', 'README.md', 'LICENSE']) {
+for (const shipped of [patchRel.replace(/^\.\//u, ''), 'lib/index.js', 'client.js', 'recipes', 'README.md', 'LICENSE']) {
   assert((manifest.files as string[]).includes(shipped), `files must ship ${shipped}`)
 }
+assert.strictEqual(manifest.exports?.['./client'], './client.js', 'exports must expose ./client')
+assert.strictEqual(manifest.dsh?.client?.platform, 'web', 'dsh.client.platform must be web')
+assert.ok(manifest.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-settings'), 'dsh.client injects ui-settings')
+assert.ok(manifest.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-slots'), 'dsh.client injects ui-slots')
+
+// ── browser client module registers settings.section and cleans up styles ───
+const clientSource = readFileSync(join(import.meta.dirname, 'client.js'), 'utf8')
+let loadedClient: { id: string; factory: (req: (id: string) => unknown) => { inject: string[]; apply: (ctx: unknown) => void } } | undefined
+const appendedTags: Array<{ dataset: Record<string, string>; textContent: string; removed: boolean; remove(): void }> = []
+runInNewContext(clientSource, {
+  window: {
+    __ModuleLoader__: {
+      load(entry: typeof loadedClient) { loadedClient = entry },
+    },
+  },
+  document: {
+    createElement() {
+      const tag = { dataset: {} as Record<string, string>, textContent: '', removed: false, remove() { tag.removed = true } }
+      return tag
+    },
+    head: {
+      appendChild(tag: (typeof appendedTags)[number]) { appendedTags.push(tag) },
+    },
+  },
+  fetch: async () => ({ ok: true, json: async () => ({ images: [], disk: { usedPercent: 0, totalBytes: 0, freeBytes: 0, thresholds: {} }, now: 0 }) }),
+  Date,
+  Math,
+  Intl,
+  Object,
+  Array,
+  String,
+  Number,
+  Error,
+  JSON,
+})
+assert.ok(loadedClient !== undefined, 'client.js registers through window.__ModuleLoader__.load')
+assert.strictEqual(loadedClient.id, 'dsh-podman-sb')
+const clientMod = loadedClient.factory((id) => {
+  assert.strictEqual(id, 'react')
+  return {
+    createElement: (type: unknown, props: unknown, ...children: unknown[]) => ({ type, props, children }),
+    useState: (init: unknown) => [typeof init === 'function' ? (init as () => unknown)() : init, () => {}],
+    useEffect: () => {},
+    useCallback: (fn: unknown) => fn,
+  }
+})
+assert.deepStrictEqual([...clientMod.inject], ['slots'])
+const clientCleanups: Array<() => void> = []
+const slotRegs: Array<{ name: string; id: string; order: number; label: string }> = []
+clientMod.apply({
+  effect(fn: () => (() => void) | void) {
+    const dispose = fn()
+    if (typeof dispose === 'function') clientCleanups.push(dispose)
+  },
+  slots: {
+    inject(name: string, fn: () => unknown) {
+      assert.strictEqual(name, 'settings.section')
+      fn()
+    },
+    register(opts: (typeof slotRegs)[number], render: () => unknown) {
+      slotRegs.push(opts)
+      const tree = render()
+      assert.ok(tree !== null && tree !== undefined, 'settings component renders initial state')
+    },
+  },
+})
+assert.strictEqual(slotRegs.length, 1)
+assert.strictEqual(slotRegs[0].name, 'settings.section')
+assert.strictEqual(slotRegs[0].id, 'podman-sb')
+assert.strictEqual(appendedTags.length, 1)
+assert.strictEqual(appendedTags[0].dataset.plugin, 'dsh-podman-sb')
+for (const cleanup of clientCleanups) cleanup()
+assert.strictEqual(appendedTags[0].removed, true, 'disposing client plugin removes its style element')
 assert(patch.includes(`name: '${manifest.name}'`), 'bundle layer must reference the module by package name')
 assert(!patch.includes('./index.ts'), 'bundle layer must not reference source paths')
 const DSH_RUNTIME = '0.3.0-rc.2'
