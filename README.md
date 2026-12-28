@@ -67,9 +67,11 @@ Rootless-safe by construction — there is no escape hatch to find:
   storage quota ceiling and no fixed GiB floor. Instead, container-storage disk
   pressure triggers tiered reclamation on tool calls and the 60-second sweep:
   - `80%` (`diskWarnPercent`): warn in `podman_host_resources`.
-  - `85%` (`diskPrunePercent`): zero-data-loss prune of stopped/expired managed
-    containers, dangling images (`podman image prune -f`), and build cache
-    (`podman image prune -f --build-cache`).
+  - `85%` (`diskPrunePercent`): prune exited/stopped/expired managed containers
+    (removing their writable layers), plus user-wide dangling untagged images
+    (`podman image prune -f`, never `-a`) and build cache
+    (`podman image prune -f --build-cache`; skipped gracefully on older Podman).
+    Tagged images stay cached indefinitely.
   - `90%` (`diskEvictPercent`): run prune first, then evict live managed
     containers one at a time (largest writable layer from `podman ps -s`,
     tie-broken by oldest `createdAt`), re-checking `statfs` after each removal
@@ -83,17 +85,23 @@ Rootless-safe by construction — there is no escape hatch to find:
 For hard isolation between Podman and your host OS/DSH files without setting
 per-container quotas, back rootless Podman's `graphroot`
 (`~/.local/share/containers/storage`) with a separate partition or a sparse
-loopback filesystem image:
+loopback filesystem image **stored on a separate disk/partition** (an image on
+`/` can still fill `/` as it grows):
 
 ```sh
-truncate -s 40G ~/podman-storage.img
-mkfs.ext4 -F ~/podman-storage.img
-# mount via /etc/fstab (user-owned) onto ~/.local/share/containers/storage
+# 1. Stop all rootless containers and back up existing storage first.
+# 2. Create and format the image owned by your UID/GID (zero reserved blocks):
+truncate -s 40G /mnt/data/podman-storage.img
+mkfs.ext4 -m 0 -E root_owner=$(id -u):$(id -g) /mnt/data/podman-storage.img
+# 3. Add a root-owned /etc/fstab entry (adjust UID/path; add SELinux context on enforcing hosts):
+#    /mnt/data/podman-storage.img  /home/<user>/.local/share/containers/storage  ext4  loop,noauto,user,defaults  0  0
+# 4. Mount it, then restore your backed-up ~/.local/share/containers/storage contents.
 ```
 
-Containers still see no individual ceiling, and a runaway container physically
-cannot fill `/` or crash DSH. `podman_host_resources` and tiered reclamation
-automatically `statfs` the mounted `graphroot`.
+Containers still see no individual ceiling, and when the backing image or
+partition is separate from `/`, a runaway container cannot fill `/` or crash
+DSH. `podman_host_resources` and tiered reclamation `statfs`
+`~/.local/share/containers/storage` directly (falling back to `$HOME` if absent).
 
 ## Go-to catalog
 

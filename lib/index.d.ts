@@ -167,7 +167,7 @@ export declare function parseRwSizeBytes(row: Record<string, unknown>): number;
 /** Minimal managed container record used by tiered disk reclamation. */
 export interface ReclaimCandidate {
     name: string;
-    state: string;
+    state?: string;
     createdAt: number;
     expiresAt: number;
     rwSizeBytes?: number;
@@ -195,6 +195,7 @@ export interface DiskPurgeResult {
         container: string;
         error: string;
     }>;
+    writesBlocked: boolean;
     text: string;
 }
 /** Format a human-readable banner describing a tiered disk reclamation pass. */
@@ -483,8 +484,8 @@ export type DiskNukeDeps = DiskReclaimDeps;
 /**
  * Tiered container-storage reclamation:
  * - Below `diskPrunePercent` (85%): single statfs check, zero podman calls.
- * - Tier 1 (`prune`, 85..89.9%): remove stopped/expired managed containers +
- *   `podman image prune -f` (dangling only, never `-a`) +
+ * - Tier 1 (`prune`, 85..89.9%): remove exited/stopped/expired managed
+ *   containers + user-wide `podman image prune -f` (dangling only, never `-a`) +
  *   `podman image prune -f --build-cache`.
  * - Tier 2 (`evict`, 90..94.9%): Tier 1 first, then evict live managed
  *   containers one at a time (largest rwSize, then oldest createdAt),

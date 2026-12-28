@@ -219,7 +219,7 @@ export function resolveConfig(config: Config = {}): Options {
   const diskNukePercent = validPct(config.diskNukePercent, DEFAULT_DISK_NUKE_PERCENT)
   const diskEvictPercent = Math.min(diskNukePercent, validPct(config.diskEvictPercent, DEFAULT_DISK_EVICT_PERCENT))
   const diskPrunePercent = Math.min(diskEvictPercent, validPct(config.diskPrunePercent, DEFAULT_DISK_PRUNE_PERCENT))
-  const diskTargetPercent = Math.min(diskEvictPercent, validPct(config.diskTargetPercent, DEFAULT_DISK_TARGET_PERCENT))
+  const diskTargetPercent = Math.min(diskPrunePercent, diskEvictPercent, validPct(config.diskTargetPercent, DEFAULT_DISK_TARGET_PERCENT))
   const diskWarnPercent = Math.min(diskPrunePercent, validPct(config.diskWarnPercent, DEFAULT_DISK_WARN_PERCENT))
   return {
     containerCLI: config.containerCLI ?? 'podman',
@@ -439,7 +439,7 @@ export function parseRwSizeBytes(row: Record<string, unknown>): number {
 /** Minimal managed container record used by tiered disk reclamation. */
 export interface ReclaimCandidate {
   name: string
-  state: string
+  state?: string
   createdAt: number
   expiresAt: number
   rwSizeBytes?: number
@@ -483,6 +483,7 @@ export interface DiskPurgeResult {
   prunedBuildCache: boolean
   removed: string[]
   failed: Array<{ container: string; error: string }>
+  writesBlocked: boolean
   text: string
 }
 
@@ -507,13 +508,16 @@ export function formatDiskPurgeBanner(purge: DiskPurgeResult): string {
   if (evicted.length > 0) {
     const verb = purge.tier === 'nuke' ? 'Nuclear cleanup removed' : 'Evicted'
     parts.push(`${verb} ${evicted.length} live managed container(s): ${evicted.join(', ')}.`)
-  } else if (purge.tier === 'nuke' && purge.removed.length === 0) {
-    parts.push('No managed containers remained to remove.')
+  } else if (purge.tier === 'nuke') {
+    parts.push('No live managed containers remained to remove.')
   }
   if (purge.failed.length > 0) {
     parts.push(`Failed to remove: ${purge.failed.map((f) => `${f.container} (${f.error})`).join('; ')}.`)
   }
   parts.push(`Disk usage after ${purge.tier}: ${purge.afterUsedPercent.toFixed(1)}%.`)
+  if (purge.writesBlocked === true) {
+    parts.push('Writes remain blocked until storage drops below the eviction threshold.')
+  }
   return parts.join(' ')
 }
 
@@ -1641,11 +1645,28 @@ export type DiskNukeDeps = DiskReclaimDeps
 /** Live single-flight reclaim promises keyed by dataDir so parallel tool calls never double-evict. */
 const reclaimInFlight = new Map<string, Promise<DiskPurgeResult>>()
 
+/** Container states safe to treat as stopped in Tier 1 (all other/unknown states stay live). */
+const STOPPED_CONTAINER_STATES = new Set(['exited', 'stopped', 'dead'])
+
+function readStorageUsedPercentSafe(): number {
+  const storageRoot = join(homedir(), '.local/share/containers/storage')
+  for (const candidate of [storageRoot, homedir()]) {
+    try {
+      if (!existsSync(candidate)) continue
+      const stats = statfsSync(candidate)
+      return diskUsedPercent(Number(stats.blocks) * Number(stats.bsize), Number(stats.bavail) * Number(stats.bsize))
+    } catch (error: unknown) {
+      console.warn(`[podman-sb] statfs failed for ${candidate}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return Number.NaN
+}
+
 /**
  * Tiered container-storage reclamation:
  * - Below `diskPrunePercent` (85%): single statfs check, zero podman calls.
- * - Tier 1 (`prune`, 85..89.9%): remove stopped/expired managed containers +
- *   `podman image prune -f` (dangling only, never `-a`) +
+ * - Tier 1 (`prune`, 85..89.9%): remove exited/stopped/expired managed
+ *   containers + user-wide `podman image prune -f` (dangling only, never `-a`) +
  *   `podman image prune -f --build-cache`.
  * - Tier 2 (`evict`, 90..94.9%): Tier 1 first, then evict live managed
  *   containers one at a time (largest rwSize, then oldest createdAt),
@@ -1658,14 +1679,19 @@ export async function reclaimIfDiskHigh(
   signal?: AbortSignal,
   deps?: DiskReclaimDeps,
 ): Promise<DiskPurgeResult> {
+  if (signal?.aborted) throw new PodmanSbError('reclaim aborted', 'PODMAN_SB_ABORTED')
   if (deps === undefined) {
-    const existing = reclaimInFlight.get(options.dataDir)
-    if (existing !== undefined) return await existing
-    const promise = runReclaimIfDiskHigh(options, signal).finally(() => {
-      if (reclaimInFlight.get(options.dataDir) === promise) reclaimInFlight.delete(options.dataDir)
-    })
-    reclaimInFlight.set(options.dataDir, promise)
-    return await promise
+    // Run shared single-flight reclaim without tying it to the first caller's AbortSignal.
+    let promise = reclaimInFlight.get(options.dataDir)
+    if (promise === undefined) {
+      promise = runReclaimIfDiskHigh(options, undefined).finally(() => {
+        if (reclaimInFlight.get(options.dataDir) === promise) reclaimInFlight.delete(options.dataDir)
+      })
+      reclaimInFlight.set(options.dataDir, promise)
+    }
+    const result = await promise
+    if (signal?.aborted) throw new PodmanSbError('reclaim aborted', 'PODMAN_SB_ABORTED')
+    return result
   }
   return await runReclaimIfDiskHigh(options, signal, deps)
 }
@@ -1675,12 +1701,15 @@ async function runReclaimIfDiskHigh(
   signal?: AbortSignal,
   deps?: DiskReclaimDeps,
 ): Promise<DiskPurgeResult> {
-  const readPct = deps?.getDiskUsedPercent ?? (() => {
-    const storageRoot = join(homedir(), '.local/share/containers/storage')
-    const diskPath = existsSync(storageRoot) ? storageRoot : homedir()
-    const stats = statfsSync(diskPath)
-    return diskUsedPercent(Number(stats.blocks) * Number(stats.bsize), Number(stats.bavail) * Number(stats.bsize))
-  })
+  const rawReadPct = deps?.getDiskUsedPercent ?? readStorageUsedPercentSafe
+  const readPct = (): number => {
+    try {
+      return rawReadPct()
+    } catch (error: unknown) {
+      console.warn(`[podman-sb] disk usage check failed: ${error instanceof Error ? error.message : String(error)}`)
+      return Number.NaN
+    }
+  }
   const usedPercent = readPct()
   const tier = diskReclaimTier(usedPercent, options)
   if (tier === 'none') {
@@ -1688,7 +1717,7 @@ async function runReclaimIfDiskHigh(
       triggered: false, tier, usedPercent, afterUsedPercent: usedPercent,
       thresholdPercent: options.diskPrunePercent,
       prunedStopped: [], prunedImages: false, prunedBuildCache: false,
-      removed: [], failed: [], text: '',
+      removed: [], failed: [], writesBlocked: false, text: '',
     }
   }
   const thresholdPercent = tier === 'nuke'
@@ -1697,7 +1726,15 @@ async function runReclaimIfDiskHigh(
       ? options.diskEvictPercent
       : options.diskPrunePercent
   const nowMs = deps?.now?.() ?? Date.now()
-  const listFn = deps?.list ?? ((opts, sig) => listManaged(opts, sig, true))
+  const listFn = deps?.list ?? (async (opts, sig) => {
+    if (tier !== 'evict') return await listManaged(opts, sig, false)
+    try {
+      return await listManaged(opts, sig, true)
+    } catch (error: unknown) {
+      console.warn(`[podman-sb] reclaim ps -s failed, retrying without sizes: ${error instanceof Error ? error.message : String(error)}`)
+      return await listManaged(opts, sig, false)
+    }
+  })
   const removeFn = deps?.remove ?? (async (container: string, opts: Options, sig?: AbortSignal) => {
     await cancelTimer(container)
     try {
@@ -1710,8 +1747,8 @@ async function runReclaimIfDiskHigh(
   })
   const pruneImagesFn = deps?.pruneImages ?? (async (opts: Options, sig?: AbortSignal) => {
     try {
-      await podman(opts, [...IMAGE_PRUNE_ARGS], sig, 120_000)
-      return true
+      const { stdout } = await podman(opts, [...IMAGE_PRUNE_ARGS], sig, 120_000)
+      return stdout.trim().length > 0
     } catch (error: unknown) {
       console.warn(`[podman-sb] image prune failed: ${error instanceof Error ? error.message : String(error)}`)
       return false
@@ -1719,8 +1756,8 @@ async function runReclaimIfDiskHigh(
   })
   const pruneBuildCacheFn = deps?.pruneBuildCache ?? (async (opts: Options, sig?: AbortSignal) => {
     try {
-      await podman(opts, [...BUILD_CACHE_PRUNE_ARGS], sig, 120_000)
-      return true
+      const { stdout } = await podman(opts, [...BUILD_CACHE_PRUNE_ARGS], sig, 120_000)
+      return stdout.trim().length > 0
     } catch (error: unknown) {
       console.warn(`[podman-sb] build cache prune skipped: ${error instanceof Error ? error.message : String(error)}`)
       return false
@@ -1728,15 +1765,17 @@ async function runReclaimIfDiskHigh(
   })
 
   let rows: ReclaimCandidate[] = []
-  try {
-    rows = await listFn(options, signal)
-  } catch (error: unknown) {
-    console.warn(`[podman-sb] reclaim list failed: ${error instanceof Error ? error.message : String(error)}`)
-  }
   const initialState = readState(options)
   const prunedStopped: string[] = []
   const removed: string[] = []
   const failed: Array<{ container: string; error: string }> = []
+  try {
+    rows = await listFn(options, signal)
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.warn(`[podman-sb] reclaim list failed: ${message}`)
+    failed.push({ container: '(inventory)', error: message })
+  }
 
   const tryRemove = async (row: ReclaimCandidate, isStoppedOrExpired: boolean): Promise<void> => {
     try {
@@ -1754,11 +1793,12 @@ async function runReclaimIfDiskHigh(
     const ledger = initialState.containers[row.name]
     const expiresAt = effectiveExpiresAt(ledger?.createdAt, ledger?.expiresAt, row.createdAt, row.expiresAt)
     const expired = expiresAt > 0 && nowMs >= expiresAt
-    if (row.state !== 'running' || expired) stoppedOrExpired.push(row)
+    const stateLower = typeof row.state === 'string' ? row.state.toLowerCase() : ''
+    if (STOPPED_CONTAINER_STATES.has(stateLower) || expired) stoppedOrExpired.push(row)
     else live.push(row)
   }
 
-  // Tier 1: zero-data-loss reclaim (stopped/expired containers + dangling images + build cache).
+  // Tier 1: reclaim exited/stopped/expired managed containers + user-wide dangling images & build cache.
   for (const row of stoppedOrExpired) await tryRemove(row, true)
   const prunedImages = await pruneImagesFn(options, signal)
   const prunedBuildCache = await pruneBuildCacheFn(options, signal)
@@ -1791,9 +1831,10 @@ async function runReclaimIfDiskHigh(
     }
     if (dirty) writeState(options, latestState)
   }
+  const writesBlocked = Number.isFinite(currentPct) && currentPct >= options.diskEvictPercent
   const result: DiskPurgeResult = {
     triggered: true, tier, usedPercent, afterUsedPercent: currentPct, thresholdPercent,
-    prunedStopped, prunedImages, prunedBuildCache, removed, failed, text: '',
+    prunedStopped, prunedImages, prunedBuildCache, removed, failed, writesBlocked, text: '',
   }
   result.text = formatDiskPurgeBanner(result)
   console.warn(`[podman-sb] ${result.text}`)
@@ -1838,7 +1879,8 @@ async function sweepOnce(options: Options, signal?: AbortSignal, checkDisk = tru
     return
   }
   const state = readState(options)
-  let dirty = false
+  const deletedNames: string[] = []
+  const adoptedEntries: Array<[string, { createdAt: number; expiresAt: number }]> = []
   const now = Date.now()
   for (const row of rows) {
     const ledger = state.containers[row.name]
@@ -1856,13 +1898,11 @@ async function sweepOnce(options: Options, signal?: AbortSignal, checkDisk = tru
           continue
         }
       }
-      delete state.containers[row.name]
-      dirty = true
+      deletedNames.push(row.name)
       continue
     }
     if (ledger === undefined) {
-      state.containers[row.name] = { createdAt: row.createdAt, expiresAt }
-      dirty = true
+      adoptedEntries.push([row.name, { createdAt: row.createdAt, expiresAt }])
       try {
         await armTimer(row.name, expiresAt, options)
       } catch (armError: unknown) {
@@ -1883,7 +1923,23 @@ async function sweepOnce(options: Options, signal?: AbortSignal, checkDisk = tru
       } catch { /* systemd absent: periodic sweep owns the deadline */ }
     }
   }
-  if (dirty) writeState(options, state)
+  if (deletedNames.length > 0 || adoptedEntries.length > 0) {
+    const latestState = readState(options)
+    let dirty = false
+    for (const name of deletedNames) {
+      if (name in latestState.containers) {
+        delete latestState.containers[name]
+        dirty = true
+      }
+    }
+    for (const [name, entry] of adoptedEntries) {
+      if (!(name in latestState.containers)) {
+        latestState.containers[name] = entry
+        dirty = true
+      }
+    }
+    if (dirty) writeState(options, latestState)
+  }
   if (checkDisk) {
     await reclaimIfDiskHigh(options, signal).catch((error: unknown) => {
       console.warn(`[podman-sb] disk reclaim failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -2227,7 +2283,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       + 'running sandbox count) before provisioning a container or a big build.',
     parameters: {},
     output: jsonTextOutput(),
-    isConcurrencySafe: () => true,
     async execute(): Promise<JsonValue> {
       const purge = await reclaimIfDiskHigh(options)
       const snapshot = hostSnapshot()
@@ -2583,7 +2638,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       + 'published desktop ports. Runs the expiry sweep first.',
     parameters: {},
     timeoutMs: 60_000,
-    isConcurrencySafe: () => true,
     output: jsonTextOutput(),
     async execute(_args, exec): Promise<JsonValue> {
       await sweepOnce(options, exec.signal, false)
@@ -2645,12 +2699,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string }
       const container = normalizeContainer(spec.container)
+      const owned = (await listManaged(options, exec.signal)).some((row) => row.name === container)
+      if (!owned) throw new PodmanSbError(`container "${container}" is not a managed sandbox`, 'PODMAN_SB_NOT_MANAGED')
       const diskPurge = await reclaimIfDiskHigh(options, exec.signal)
       if (diskPurge.triggered && (diskPurge.tier === 'nuke' || diskPurge.removed.includes(container))) {
         return { container, diskPurge, text: diskPurge.text || formatDiskPurgeBanner(diskPurge) }
       }
-      const owned = (await listManaged(options, exec.signal)).some((row) => row.name === container)
-      if (!owned) throw new PodmanSbError(`container "${container}" is not a managed sandbox`, 'PODMAN_SB_NOT_MANAGED')
       await removeManagedContainer(options, container, exec.signal)
       return { container, text: `removed ${container}` }
     },
@@ -2697,7 +2751,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       + 'Keeps downloads light: create pulls only what is missing.',
     parameters: {},
     timeoutMs: 60_000,
-    isConcurrencySafe: () => true,
     output: jsonTextOutput(),
     async execute(_args, exec): Promise<JsonValue> {
       const diskPurge = await reclaimIfDiskHigh(options, exec.signal)
