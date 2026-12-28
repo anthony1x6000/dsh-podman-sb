@@ -11,6 +11,11 @@
  * boot and on mutating tool calls re-arms lost timers and removes overdue
  * containers. Default 30 minutes, hard cap 24 hours from creation.
  *
+ * Storage: no per-container storage quota ceiling and no fixed GiB floor.
+ * If storage usage reaches 90% (configurable via `diskNukePercent`), the next
+ * tool call (and periodic sweep) purges all managed containers as a nuclear
+ * safety valve.
+ *
  * Rootless-safe by construction: no `--privileged`, no host docker socket,
  * published ports loopback-only, host mounts under $HOME or the workspace
  * only. Agents never see an escape hatch because there is none.
@@ -61,6 +66,9 @@ export const DEFAULT_TTL_MINUTES = 30
 
 /** Hard lifetime cap from creation, no matter how often the agent extends. */
 export const MAX_TTL_MINUTES = 24 * 60
+
+/** Default storage usage percentage that triggers nuclear container cleanup. */
+export const DEFAULT_DISK_NUKE_PERCENT = 90
 
 /** First host port tried for a desktop container's VNC publish. */
 export const VNC_PORT_BASE = 5901
@@ -138,6 +146,8 @@ export interface Config {
   defaultCpus?: number
   /** Default memory limit (MB) applied when the agent sets none. Default 2048. */
   defaultMemoryMb?: number
+  /** Disk usage percentage (1..100) that triggers nuclear cleanup of managed containers. Default 90. */
+  diskNukePercent?: number
 }
 
 /** Resolved options the runtime helpers use. */
@@ -149,11 +159,13 @@ export interface Options {
   maxContainers: number
   defaultCpus: number
   defaultMemoryMb: number
+  diskNukePercent: number
 }
 
 /** Project config onto fully-defaulted options. */
 export function resolveConfig(config: Config = {}): Options {
   const ttl = config.defaultTtlMinutes
+  const nukePct = config.diskNukePercent
   return {
     containerCLI: config.containerCLI ?? 'podman',
     defaultTtlMinutes: typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0
@@ -164,6 +176,9 @@ export function resolveConfig(config: Config = {}): Options {
     maxContainers: Math.max(1, Math.floor(config.maxContainers ?? 8)),
     defaultCpus: Math.max(1, config.defaultCpus ?? 2),
     defaultMemoryMb: Math.max(256, Math.floor(config.defaultMemoryMb ?? 2048)),
+    diskNukePercent: typeof nukePct === 'number' && Number.isFinite(nukePct) && nukePct > 0 && nukePct <= 100
+      ? nukePct
+      : DEFAULT_DISK_NUKE_PERCENT,
   }
 }
 
@@ -305,6 +320,74 @@ export function normalizePsName(names: unknown): string | undefined {
 export function labelNumber(value: string | undefined): number {
   const parsed = Number(value ?? 0)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+}
+
+/**
+ * Earliest enforceable expiry timestamp: respects both ledger and label
+ * deadlines and enforces the hard 24h cap from creation even if `expires-at`
+ * is missing or extended past creation + 24h.
+ */
+export function effectiveExpiresAt(
+  ledgerCreatedAt: number | undefined,
+  ledgerExpiresAt: number | undefined,
+  rowCreatedAt: number | undefined,
+  rowExpiresAt: number | undefined,
+): number {
+  const candidates: number[] = []
+  for (const val of [ledgerExpiresAt, rowExpiresAt]) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) candidates.push(val)
+  }
+  for (const created of [ledgerCreatedAt, rowCreatedAt]) {
+    if (typeof created === 'number' && Number.isFinite(created) && created > 0) {
+      candidates.push(created + MAX_TTL_MINUTES * 60_000)
+    }
+  }
+  return candidates.length > 0 ? Math.min(...candidates) : 0
+}
+
+/** Disk usage percentage from total and available bytes, rounded to 0.1% (0..100). */
+export function diskUsedPercent(totalBytes: number, freeBytes: number): number {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0 || !Number.isFinite(freeBytes)) return 0
+  const used = Math.max(0, totalBytes - Math.max(0, freeBytes))
+  return Math.min(100, Math.round((used / totalBytes) * 1000) / 10)
+}
+
+/** True when disk usage percentage meets or exceeds the nuclear cleanup threshold. */
+export function shouldNukeDisk(
+  usedPercent: number,
+  thresholdPercent: number = DEFAULT_DISK_NUKE_PERCENT,
+): boolean {
+  return Number.isFinite(usedPercent) && Number.isFinite(thresholdPercent)
+    && thresholdPercent > 0 && usedPercent >= thresholdPercent
+}
+
+/** Outcome of a nuclear disk-pressure check. */
+export interface DiskPurgeResult {
+  readonly [key: string]: JsonValue
+  triggered: boolean
+  usedPercent: number
+  afterUsedPercent: number
+  thresholdPercent: number
+  removed: string[]
+  failed: Array<{ container: string; error: string }>
+  text: string
+}
+
+/** Format a human-readable banner describing a nuclear disk purge. */
+export function formatDiskPurgeBanner(purge: DiskPurgeResult): string {
+  const parts = [
+    `CRITICAL DISK PRESSURE: storage usage hit ${purge.usedPercent.toFixed(1)}% (>= ${purge.thresholdPercent}% threshold).`,
+  ]
+  if (purge.removed.length > 0) {
+    parts.push(`Nuclear cleanup removed ${purge.removed.length} managed container(s): ${purge.removed.join(', ')}.`)
+  } else {
+    parts.push('No managed containers remained to remove.')
+  }
+  if (purge.failed.length > 0) {
+    parts.push(`Failed to remove: ${purge.failed.map((f) => `${f.container} (${f.error})`).join('; ')}.`)
+  }
+  parts.push(`Disk usage after purge: ${purge.afterUsedPercent.toFixed(1)}%.`)
+  return parts.join(' ')
 }
 
 /**
@@ -877,14 +960,19 @@ export function loadRecipe(id: string): string | undefined {
 }
 
 /** Guide index text: rules, catalog table, recipe list. */
-export function guideText(defaultTtlMinutes: number): string {
+export function guideText(
+  defaultTtlMinutes: number,
+  diskNukePercent: number = DEFAULT_DISK_NUKE_PERCENT,
+): string {
   const catalogRows = Object.entries(CATALOG)
     .map(([alias, entry]) => `- ${alias} → ${entry.image} — ${entry.tagline}${entry.desktop ? ' [desktop base]' : ''}`)
     .join('\n')
   const recipeRows = recipeIndex().map((r) => `- ${r.id} — ${r.title}`).join('\n')
   return [
     'Podman sandboxes. Rootless, throwaway, any distro. Default TTL '
-      + `${defaultTtlMinutes}m, max 24h from creation, extend with podman_extend.`,
+      + `${defaultTtlMinutes}m, hard cap 24h from creation (extend with podman_extend).`,
+    'No per-container storage quota ceiling. If container storage disk usage hits '
+      + `${diskNukePercent}%, the next tool call (and periodic sweep) mass-deletes all managed containers.`,
     'Stay in workspace-write — podman_* tools run outside the bash sandbox, no danger-full-access needed.',
     'One-shot command: podman_run (pass hardened: true for --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --userns=keep-id).',
     'Custom images: podman_build. Check podman_host_resources before big builds. Persistent container: podman_create + podman_exec.',
@@ -905,6 +993,7 @@ export interface HostSnapshot {
   mem: Meminfo
   diskFreeBytes: number
   diskTotalBytes: number
+  diskUsedPercent: number
   diskPath: string
   text: string
 }
@@ -918,13 +1007,17 @@ function hostSnapshot(): HostSnapshot {
   const stats = statfsSync(diskPath)
   const diskTotalBytes = Number(stats.blocks) * Number(stats.bsize)
   const diskFreeBytes = Number(stats.bavail) * Number(stats.bsize)
+  const usedPercent = diskUsedPercent(diskTotalBytes, diskFreeBytes)
   const text = [
     `Host: ${osCpus().length} cpus, load ${load1.toFixed(2)} ${load5.toFixed(2)} ${load15.toFixed(2)}`,
     `Mem:  total ${humanBytes(mem.memTotalBytes)}, available ${humanBytes(mem.memAvailableBytes)}`
       + `, swap ${humanBytes(mem.swapTotalBytes)} (${humanBytes(mem.swapFreeBytes)} free)`,
-    `Disk: ${humanBytes(diskFreeBytes)} free of ${humanBytes(diskTotalBytes)} at ${diskPath}`,
+    `Disk: ${humanBytes(diskFreeBytes)} free of ${humanBytes(diskTotalBytes)} (${usedPercent.toFixed(1)}% used) at ${diskPath}`,
   ].join('\n')
-  return { cpus: osCpus().length, load1, load5, load15, mem, diskFreeBytes, diskTotalBytes, diskPath, text }
+  return {
+    cpus: osCpus().length, load1, load5, load15, mem,
+    diskFreeBytes, diskTotalBytes, diskUsedPercent: usedPercent, diskPath, text,
+  }
 }
 
 // ── runtime helpers ─────────────────────────────────────────────────────────
@@ -1139,12 +1232,91 @@ async function armTimer(container: string, expiresAt: number, options: Options):
   }
 }
 
+/** Internal seam for testing nuclear disk cleanup without a live daemon or full disk. */
+export interface DiskNukeDeps {
+  getDiskUsedPercent?: () => number
+  list?: (options: Options, signal?: AbortSignal) => Promise<Array<{ name: string; createdAt: number; expiresAt: number }>>
+  remove?: (container: string, options: Options, signal?: AbortSignal) => Promise<boolean>
+}
+
 /**
- * Sweep managed containers: remove overdue ones, re-arm lost timers, and
- * adopt label-only rows (a DSH crash orphaned their state). Called at boot
- * and from mutating tools.
+ * Check container-storage disk usage and, if at or above `options.diskNukePercent`
+ * (default 90%), mass-delete all managed containers as a nuclear safeguard.
+ * Below threshold this performs only a statfs call and never invokes `podman`.
  */
-async function sweepOnce(options: Options, signal?: AbortSignal): Promise<void> {
+export async function nukeIfDiskFull(
+  options: Options,
+  signal?: AbortSignal,
+  deps?: DiskNukeDeps,
+): Promise<DiskPurgeResult> {
+  const readPct = deps?.getDiskUsedPercent ?? (() => {
+    const storageRoot = join(homedir(), '.local/share/containers/storage')
+    const diskPath = existsSync(storageRoot) ? storageRoot : homedir()
+    const stats = statfsSync(diskPath)
+    return diskUsedPercent(Number(stats.blocks) * Number(stats.bsize), Number(stats.bavail) * Number(stats.bsize))
+  })
+  const thresholdPercent = options.diskNukePercent
+  const usedPercent = readPct()
+  if (!shouldNukeDisk(usedPercent, thresholdPercent)) {
+    return { triggered: false, usedPercent, afterUsedPercent: usedPercent, thresholdPercent, removed: [], failed: [], text: '' }
+  }
+  const listFn = deps?.list ?? ((opts, sig) => listManaged(opts, sig))
+  const removeFn = deps?.remove ?? (async (container: string, opts: Options, sig?: AbortSignal) => {
+    await cancelTimer(container)
+    try {
+      await podman(opts, ['rm', '-tf', container], sig, 60_000)
+      return true
+    } catch (error: unknown) {
+      if (await containerExists(opts, container, sig)) throw error
+      return true
+    }
+  })
+  const rows = await listFn(options, signal)
+  const state = readState(options)
+  let dirty = false
+  const removed: string[] = []
+  const failed: Array<{ container: string; error: string }> = []
+  for (const row of rows) {
+    try {
+      await removeFn(row.name, options, signal)
+      removed.push(row.name)
+      if (row.name in state.containers) {
+        delete state.containers[row.name]
+        dirty = true
+      }
+    } catch (error: unknown) {
+      failed.push({ container: row.name, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+  if (dirty) writeState(options, state)
+  const afterUsedPercent = readPct()
+  const result: DiskPurgeResult = { triggered: true, usedPercent, afterUsedPercent, thresholdPercent, removed, failed, text: '' }
+  result.text = formatDiskPurgeBanner(result)
+  console.warn(`[podman-sb] ${result.text}`)
+  return result
+}
+
+async function guardDiskForWrite(options: Options, signal?: AbortSignal): Promise<DiskPurgeResult> {
+  const purge = await nukeIfDiskFull(options, signal)
+  if (purge.triggered && shouldNukeDisk(purge.afterUsedPercent, options.diskNukePercent)) {
+    throw new PodmanSbError(purge.text || formatDiskPurgeBanner(purge), 'PODMAN_SB_DISK_CRITICAL')
+  }
+  return purge
+}
+
+async function guardDiskForTarget(options: Options, signal?: AbortSignal): Promise<void> {
+  const purge = await nukeIfDiskFull(options, signal)
+  if (purge.triggered) {
+    throw new PodmanSbError(purge.text || formatDiskPurgeBanner(purge), 'PODMAN_SB_DISK_CRITICAL')
+  }
+}
+
+/**
+ * Sweep managed containers: remove overdue ones (enforcing the hard 24h cap
+ * from creation), re-arm lost timers, adopt label-only rows, and optionally
+ * trigger the nuclear disk-usage purge. Called at boot, every 60s, and from tools.
+ */
+async function sweepOnce(options: Options, signal?: AbortSignal, checkDisk = true): Promise<void> {
   let rows: ManagedRow[]
   try {
     rows = await listManaged(options, signal)
@@ -1157,10 +1329,7 @@ async function sweepOnce(options: Options, signal?: AbortSignal): Promise<void> 
   const now = Date.now()
   for (const row of rows) {
     const ledger = state.containers[row.name]
-    // Ledger and label disagree: the earlier deadline wins (audit run-1).
-    const expiresAt = Math.min(
-      ...[ledger?.expiresAt, row.expiresAt].filter((value) => Number.isFinite(value) && value > 0),
-    )
+    const expiresAt = effectiveExpiresAt(ledger?.createdAt, ledger?.expiresAt, row.createdAt, row.expiresAt)
     if (!Number.isFinite(expiresAt) || expiresAt <= 0) continue
     if (now >= expiresAt) {
       await cancelTimer(row.name)
@@ -1202,6 +1371,11 @@ async function sweepOnce(options: Options, signal?: AbortSignal): Promise<void> 
     }
   }
   if (dirty) writeState(options, state)
+  if (checkDisk) {
+    await nukeIfDiskFull(options, signal).catch((error: unknown) => {
+      console.warn(`[podman-sb] disk purge failed: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
 }
 
 /** Find the first bindable loopback port at or past a base. */
@@ -1235,15 +1409,7 @@ async function ensureImage(options: Options, image: string, signal?: AbortSignal
     await podman(options, ['image', 'inspect', image], signal, 30_000)
     return 'cached'
   } catch { /* not local yet */ }
-  // Free-space watermark before any pull: downloads stay light by refusing to
-  // start when the storage mount is nearly full (audit run-1).
-  const disk = hostSnapshot()
-  if (disk.diskFreeBytes < 5 * 1024 ** 3) {
-    throw new PodmanSbError(
-      `container storage has only ${humanBytes(disk.diskFreeBytes)} free (< 5 GiB floor); prune images before pulling ${image}`,
-      'PODMAN_SB_DISK_FLOOR',
-    )
-  }
+  await guardDiskForWrite(options, signal)
   await podman(options, ['pull', image], signal, 600_000)
   return 'pulled'
 }
@@ -1302,6 +1468,7 @@ interface CreatedContainer {
   vncHostPort?: number
   novncHostPort?: number
   timerWarning?: string
+  diskPurge?: DiskPurgeResult
   host: HostSnapshot
 }
 
@@ -1312,7 +1479,8 @@ async function createManagedContainer(
   spec: CreateArgs,
   signal?: AbortSignal,
 ): Promise<CreatedContainer> {
-  await sweepOnce(options, signal)
+  await sweepOnce(options, signal, false)
+  const diskPurge = await guardDiskForWrite(options, signal)
   const container = containerName(spec.name)
   if (await containerExists(options, container, signal)) {
     throw new PodmanSbError(`container "${container}" already exists`, 'PODMAN_SB_NAME_TAKEN')
@@ -1396,6 +1564,7 @@ async function createManagedContainer(
     ...(vncHostPort !== undefined ? { vncHostPort } : {}),
     ...(novncHostPort !== undefined ? { novncHostPort } : {}),
     ...(timerWarning !== undefined ? { timerWarning } : {}),
+    ...(diskPurge.triggered ? { diskPurge } : {}),
     host: hostSnapshot(),
   }
 }
@@ -1483,7 +1652,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       + 'Use podman_run for one-shot commands (add hardened: true for offline --read-only --cap-drop=ALL '
       + '--userns=keep-id sandboxes, mount_workspace: true to mount the session workspace at /workspace), '
       + 'podman_build to build Containerfiles, and podman_create + podman_exec for persistent containers. '
-      + `Default lifetime ${options.defaultTtlMinutes} minutes, hard max 24h from creation. Read `
+      + `Default lifetime ${options.defaultTtlMinutes} minutes, hard max 24h from creation. `
+      + `No per-container storage quota; at >= ${options.diskNukePercent}% disk usage, managed containers are mass-deleted automatically. Read `
       + 'podman_host_resources before provisioning anything heavy. Call '
       + 'podman_guide for the image catalog and premade recipes (KDE Plasma desktop '
       + 'for dsh-cu, Node LTS + pnpm, flatpak/flathub, and more).',
@@ -1501,6 +1671,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     isConcurrencySafe: () => true,
     async execute(): Promise<JsonValue> {
+      const purge = await nukeIfDiskFull(options)
       const snapshot = hostSnapshot()
       let running = 0
       try {
@@ -1508,13 +1679,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         running = rows.filter((row) => row.state === 'running').length
       } catch { /* podman missing: the snapshot still answers */ }
       const warnings: string[] = []
+      if (purge.triggered) {
+        warnings.push(purge.text)
+      } else if (snapshot.diskUsedPercent >= Math.max(0, options.diskNukePercent - 10)) {
+        warnings.push(`disk usage ${snapshot.diskUsedPercent.toFixed(1)}% approaching ${options.diskNukePercent}% nuclear cleanup threshold`)
+      }
       if (snapshot.mem.memAvailableBytes < 1024 ** 3) {
         warnings.push('under 1 GiB memory available: skip desktop containers, keep builds small')
       }
       if (snapshot.load1 > snapshot.cpus) {
         warnings.push(`load ${snapshot.load1.toFixed(2)} above ${snapshot.cpus} cpus: expect slow builds`)
       }
-      return { ...snapshot, runningSandboxes: running, warnings, text: snapshot.text }
+      const textOut = purge.triggered ? `${purge.text}\n${snapshot.text}` : snapshot.text
+      return { ...snapshot, runningSandboxes: running, warnings, ...(purge.triggered ? { diskPurge: purge } : {}), text: textOut }
     },
   }))
 
@@ -1543,8 +1720,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       const spec = args as CreateArgs
       const cwd = await getCwd(exec)
       const created = await createManagedContainer(options, home, cwd, spec, exec.signal)
-      const { container, image, imageState, desktop, expiresAt, ttlMinutes, publishedPorts, vncHostPort, novncHostPort, timerWarning, host: snapshot } = created
+      const { container, image, imageState, desktop, expiresAt, ttlMinutes, publishedPorts, vncHostPort, novncHostPort, timerWarning, diskPurge, host: snapshot } = created
       const lines = [
+        ...(diskPurge?.triggered ? [diskPurge.text] : []),
         `Container ${container} up. Image ${image} (${imageState}).`,
         `Lifetime: ${ttlText(remainingMs(expiresAt, Date.now()))} (expires ${new Date(expiresAt).toISOString()}).`,
       ]
@@ -1564,6 +1742,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         publishedPorts,
         ...(vncHostPort !== undefined ? { vncHostPort } : {}),
         ...(novncHostPort !== undefined ? { novncHostPort } : {}),
+        ...(diskPurge !== undefined ? { diskPurge } : {}),
         host: snapshot, text: lines.join('\n'),
       }
     },
@@ -1608,12 +1787,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       const footer = keep
         ? `Container ${created.container} kept running (TTL ${ttlText(remainingMs(created.expiresAt, Date.now()))}).`
         : `Container ${created.container} removed.`
+      const prefix = created.diskPurge?.triggered ? `${created.diskPurge.text}\n` : ''
       return {
         ...result,
         image: created.image,
         imageState: created.imageState,
         kept: keep,
-        text: `${result.text}\n${footer}`,
+        ...(created.diskPurge !== undefined ? { diskPurge: created.diskPurge } : {}),
+        text: `${prefix}${result.text}\n${footer}`,
       }
     },
   }))
@@ -1621,7 +1802,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   register(defineTool({
     name: 'podman_build',
     description: 'Build a rootless container image from a Containerfile/Dockerfile inside the session '
-      + 'workspace or $HOME without needing danger-full-access. Checks the 5 GiB disk floor first.',
+      + `workspace or $HOME without needing danger-full-access. Triggers nuclear cleanup of managed containers if disk usage reaches ${options.diskNukePercent}%.`,
     parameters: {
       tag: { type: 'string', required: true, description: 'Target image tag, e.g. localhost/retro-audit or my-tool:dev.' },
       context: { type: 'string', required: true, description: 'Build context directory under the session workspace or $HOME.' },
@@ -1638,13 +1819,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         network?: string; build_args?: Record<string, string>; timeout_seconds?: number
       }
       const cwd = await getCwd(exec)
-      const disk = hostSnapshot()
-      if (disk.diskFreeBytes < 5 * 1024 ** 3) {
-        throw new PodmanSbError(
-          `container storage has only ${humanBytes(disk.diskFreeBytes)} free (< 5 GiB floor); prune images before building ${spec.tag}`,
-          'PODMAN_SB_DISK_FLOOR',
-        )
-      }
+      await sweepOnce(options, exec.signal, false)
+      const diskPurge = await guardDiskForWrite(options, exec.signal)
       const argv = buildBuildArgs({
         tag: spec.tag,
         context: spec.context,
@@ -1668,11 +1844,16 @@ export function apply(ctx: Context, config: Config = {}): void {
         stderr = failure.stderr ?? ''
       }
       const body = [
+        ...(diskPurge.triggered ? [diskPurge.text] : []),
         stdout.length > 0 ? truncateIo(stdout) : '',
         stderr.trim().length > 0 ? `[stderr]\n${truncateIo(stderr.trim())}` : '',
         exitCode === 0 ? `Built ${spec.tag} [exit code: 0]` : `[exit code: ${exitCode}]`,
       ].filter((part) => part.length > 0).join('\n')
-      return { tag: spec.tag, exitCode, stdout: truncateIo(stdout), stderr: truncateIo(stderr), text: body }
+      return {
+        tag: spec.tag, exitCode, stdout: truncateIo(stdout), stderr: truncateIo(stderr),
+        ...(diskPurge.triggered ? { diskPurge } : {}),
+        text: body,
+      }
     },
   }))
 
@@ -1690,6 +1871,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, command: string, workdir?: string, timeout_seconds?: number }
+      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
       return await execInContainer(options, container, spec.command, spec.workdir, spec.timeout_seconds, exec.signal)
     },
@@ -1712,6 +1894,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, session: string, keys: string, enter?: boolean, wait_seconds?: number, lines?: number }
+      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
       const session = validateSession(spec.session)
       const created = !(await tmux(options, container, ['has-session', '-t', session], exec.signal))
@@ -1741,6 +1924,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, session: string, lines?: number }
+      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
       const session = validateSession(spec.session)
       const pane = await capturePane(options, container, session, spec.lines ?? 40, exec.signal)
@@ -1758,6 +1942,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string }
+      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
       const { stdout } = await podman(
         options, ['exec', container, 'tmux', 'ls', '--format', '#{session_name}'], exec.signal, 30_000,
@@ -1778,6 +1963,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, session?: string }
+      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
       const argv = spec.session !== undefined
         ? ['kill-session', '-t', validateSession(spec.session)]
@@ -1801,6 +1987,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, src: string, dst: string, to_container: boolean }
+      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
       const cwd = await getCwd(exec)
       let argv: string[]
@@ -1837,7 +2024,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     isConcurrencySafe: () => true,
     output: jsonTextOutput(),
     async execute(_args, exec): Promise<JsonValue> {
-      await sweepOnce(options, exec.signal)
+      await sweepOnce(options, exec.signal, false)
+      const diskPurge = await nukeIfDiskFull(options, exec.signal)
       const rows = await listManaged(options, exec.signal)
       const state = readState(options)
       const now = Date.now()
@@ -1852,7 +2040,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           ...(row.novncPort !== undefined ? { novncPort: row.novncPort } : {}),
         }
       })
-      const textOut = items.length === 0
+      const baseText = items.length === 0
         ? 'No sandboxes. Create one with podman_create.'
         : items.map((item) => {
             const bits = [`${item.full}  ${item.image}  [${item.state}]  TTL ${item.remaining}`]
@@ -1861,7 +2049,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             return bits.join('\n')
           }).join('\n')
-      return { containers: items, text: textOut }
+      const textOut = diskPurge.triggered ? `${diskPurge.text}\n${baseText}` : baseText
+      return { containers: items, ...(diskPurge.triggered ? { diskPurge } : {}), text: textOut }
     },
   }))
 
@@ -1876,6 +2065,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string }
+      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
       await podman(options, ['stop', '-t', '10', container], exec.signal, 60_000)
       return { container, text: `stopped ${container} (TTL still ticking)` }
@@ -1893,6 +2083,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string }
       const container = normalizeContainer(spec.container)
+      const diskPurge = await nukeIfDiskFull(options, exec.signal)
+      if (diskPurge.triggered) {
+        return { container, diskPurge, text: diskPurge.text || formatDiskPurgeBanner(diskPurge) }
+      }
       const owned = (await listManaged(options, exec.signal)).some((row) => row.name === container)
       if (!owned) throw new PodmanSbError(`container "${container}" is not a managed sandbox`, 'PODMAN_SB_NOT_MANAGED')
       await removeManagedContainer(options, container, exec.signal)
@@ -1912,8 +2106,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, ttl_minutes: number }
+      await sweepOnce(options, exec.signal, false)
+      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
-      await sweepOnce(options, exec.signal)
       const rows = await listManaged(options, exec.signal)
       const row = rows.find((candidate) => candidate.name === container)
       if (row === undefined) throw new PodmanSbError(`container "${container}" is not a managed sandbox`)
@@ -1943,6 +2138,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     isConcurrencySafe: () => true,
     output: jsonTextOutput(),
     async execute(_args, exec): Promise<JsonValue> {
+      const diskPurge = await nukeIfDiskFull(options, exec.signal)
       const { stdout } = await podman(options, ['images', '--format', 'json'], exec.signal, 60_000)
       let images: Array<{ RepoTags?: string[], Size?: number }> = []
       try {
@@ -1958,10 +2154,15 @@ export function apply(ctx: Context, config: Config = {}): void {
         cached: cached.some((row) => row.ref === entry.image || row.ref === `${entry.image}:latest`),
       }))
       const lines = [
+        ...(diskPurge.triggered ? [diskPurge.text] : []),
         ...cached.map((row) => `${row.ref}  ${humanBytes(row.sizeBytes)}`),
         ...catalogPresence.map((row) => `${row.cached ? '[cached] ' : '[missing] '}${row.alias} → ${row.image}`),
       ]
-      return { cached, catalog: catalogPresence, text: lines.length > 0 ? lines.join('\n') : '(no images)' }
+      return {
+        cached, catalog: catalogPresence,
+        ...(diskPurge.triggered ? { diskPurge } : {}),
+        text: lines.length > 0 ? lines.join('\n') : '(no images)',
+      }
     },
   }))
 
@@ -1986,7 +2187,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
         return { recipe: spec.recipe, text: content }
       }
-      return { text: guideText(options.defaultTtlMinutes) }
+      return { text: guideText(options.defaultTtlMinutes, options.diskNukePercent) }
     },
   }))
 

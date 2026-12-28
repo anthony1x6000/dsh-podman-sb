@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import semver from 'semver'
 import {
   CATALOG,
+  DEFAULT_DISK_NUKE_PERCENT,
   DEFAULT_TTL_MINUTES,
   HARDENED_PIDS_LIMIT,
   HARDENED_TMPFS,
@@ -22,6 +23,10 @@ import {
   clampPidsLimit,
   clampExpiry,
   containerName,
+  diskUsedPercent,
+  effectiveExpiresAt,
+  formatDiskPurgeBanner,
+  guideText,
   humanBytes,
   inject,
   isPodmanSandboxFailure,
@@ -29,6 +34,7 @@ import {
   labelNumber,
   name,
   normalizePsName,
+  nukeIfDiskFull,
   ownsRow,
   parseContainerSpec,
   pruneLedger,
@@ -36,9 +42,11 @@ import {
   portSpec,
   recipeIndex,
   remainingMs,
+  resolveConfig,
   resolveImage,
   resolveSessionCwd,
   safeMount,
+  shouldNukeDisk,
   timerUnitBase,
   ttlText,
   validateNetwork,
@@ -340,6 +348,88 @@ assert.strictEqual(mem.swapFreeBytes, 1500000 * 1024)
 assert.strictEqual(humanBytes(1024), '1.0 KiB')
 assert.strictEqual(humanBytes(3 * 1024 ** 3), '3.0 GiB')
 
+// ── storage policy: no container ceiling, hard 24h cap, 90% nuclear purge ──
+assert.strictEqual(DEFAULT_DISK_NUKE_PERCENT, 90)
+assert.strictEqual(resolveConfig().diskNukePercent, 90)
+assert.strictEqual(resolveConfig({ diskNukePercent: 85 }).diskNukePercent, 85)
+assert.strictEqual(resolveConfig({ diskNukePercent: 0 }).diskNukePercent, 90, 'zero disables nothing; falls back to 90')
+assert.strictEqual(resolveConfig({ diskNukePercent: 150 }).diskNukePercent, 90)
+assert.strictEqual(diskUsedPercent(1000, 100), 90)
+assert.strictEqual(diskUsedPercent(1000, 101), 89.9)
+assert.strictEqual(diskUsedPercent(1000, 0), 100)
+assert.strictEqual(diskUsedPercent(1000, 1500), 0)
+assert.strictEqual(diskUsedPercent(0, 0), 0)
+assert.strictEqual(shouldNukeDisk(89.9, 90), false)
+assert.strictEqual(shouldNukeDisk(90, 90), true)
+assert.strictEqual(shouldNukeDisk(95.4, 90), true)
+
+// no --storage-opt ceiling in run/build args
+assert.ok(!base.some((a) => a.includes('--storage-opt')), 'run args impose no storage quota ceiling')
+assert.ok(!buildArgs.some((a) => a.includes('--storage-opt')), 'build args impose no storage quota ceiling')
+assert.ok(!readFileSync(join(import.meta.dirname, 'index.ts'), 'utf8').includes('PODMAN_SB_DISK_FLOOR'), '5 GiB disk floor must be removed')
+
+// hard 24h cap applies even when expires-at is missing or pushed past creation+24h
+const capCreated = now - 25 * 60 * 60 * 1000
+assert.strictEqual(
+  effectiveExpiresAt(capCreated, now + 60 * 60_000, capCreated, now + 60 * 60_000),
+  capCreated + MAX_TTL_MINUTES * 60_000,
+  'effectiveExpiresAt caps to creation+24h even if expires-at was extended',
+)
+assert.strictEqual(
+  effectiveExpiresAt(undefined, undefined, capCreated, undefined),
+  capCreated + MAX_TTL_MINUTES * 60_000,
+  'effectiveExpiresAt enforces creation+24h when expires-at label is missing',
+)
+assert.strictEqual(
+  effectiveExpiresAt(now, now + 30 * 60_000, now, now + 20 * 60_000),
+  now + 20 * 60_000,
+  'earlier of ledger and label wins',
+)
+
+// nuclear purge: silent below threshold, removes all managed containers at >= 90%
+let nukeCalls = 0
+const belowResult = await nukeIfDiskFull(
+  resolveConfig({ dataDir: join(fixture, 'nuke-below') }),
+  undefined,
+  {
+    getDiskUsedPercent: () => 89.9,
+    list: async () => { nukeCalls += 1; return [] },
+    remove: async () => { nukeCalls += 1; return true },
+  },
+)
+assert.strictEqual(belowResult.triggered, false)
+assert.strictEqual(nukeCalls, 0, 'below threshold does not list or delete containers')
+
+const removedNames: string[] = []
+const overPcts = [92.3, 61.5]
+let pctIdx = 0
+const overResult = await nukeIfDiskFull(
+  resolveConfig({ dataDir: join(fixture, 'nuke-over') }),
+  undefined,
+  {
+    getDiskUsedPercent: () => overPcts[Math.min(pctIdx++, overPcts.length - 1)],
+    list: async () => [
+      { name: 'dsh-sb-one', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-two', createdAt: now, expiresAt: now + 60_000 },
+    ],
+    remove: async (container) => {
+      if (container === 'dsh-sb-two') throw new Error('busy lock')
+      removedNames.push(container)
+      return true
+    },
+  },
+)
+assert.strictEqual(overResult.triggered, true)
+assert.strictEqual(overResult.usedPercent, 92.3)
+assert.strictEqual(overResult.afterUsedPercent, 61.5)
+assert.deepStrictEqual(removedNames, ['dsh-sb-one'])
+assert.deepStrictEqual(overResult.removed, ['dsh-sb-one'])
+assert.strictEqual(overResult.failed.length, 1)
+assert.strictEqual(overResult.failed[0].container, 'dsh-sb-two')
+const banner = formatDiskPurgeBanner(overResult)
+assert.ok(banner.includes('92.3%') && banner.includes('dsh-sb-one') && banner.includes('dsh-sb-two') && banner.includes('61.5%'))
+assert.ok(guideText(30).includes('90%'), 'guide documents the 90% nuclear cleanup')
+
 
 // ── security: resource caps and output bounds (audit run-1) ─────────────────
 import { clampResources, truncateIo } from './index.ts'
@@ -421,5 +511,9 @@ assert.strictEqual(built.resolveImage('alpine'), CATALOG.alpine.image)
 assert.strictEqual(built.isPodmanSandboxFailure('podman ps', 'chmod /run/user/1000/libpod: read-only file system'), true)
 assert.strictEqual(typeof built.applyHardenedPreset, 'function')
 assert.strictEqual(typeof built.buildBuildArgs, 'function')
+assert.strictEqual(built.DEFAULT_DISK_NUKE_PERCENT, 90)
+assert.strictEqual(typeof built.nukeIfDiskFull, 'function')
+assert.strictEqual(typeof built.effectiveExpiresAt, 'function')
+assert.strictEqual(built.diskUsedPercent(100, 10), 90)
 rmSync(fixture, { recursive: true, force: true })
 console.log('podman-sb selfcheck: ok')

@@ -12,6 +12,8 @@ export declare const LABEL_MANAGED = "dsh-podman-sb.managed";
 export declare const DEFAULT_TTL_MINUTES = 30;
 /** Hard lifetime cap from creation, no matter how often the agent extends. */
 export declare const MAX_TTL_MINUTES: number;
+/** Default storage usage percentage that triggers nuclear container cleanup. */
+export declare const DEFAULT_DISK_NUKE_PERCENT = 90;
 /** First host port tried for a desktop container's VNC publish. */
 export declare const VNC_PORT_BASE = 5901;
 /** First host port tried for a desktop container's noVNC publish. */
@@ -44,6 +46,8 @@ export interface Config {
     defaultCpus?: number;
     /** Default memory limit (MB) applied when the agent sets none. Default 2048. */
     defaultMemoryMb?: number;
+    /** Disk usage percentage (1..100) that triggers nuclear cleanup of managed containers. Default 90. */
+    diskNukePercent?: number;
 }
 /** Resolved options the runtime helpers use. */
 export interface Options {
@@ -54,6 +58,7 @@ export interface Options {
     maxContainers: number;
     defaultCpus: number;
     defaultMemoryMb: number;
+    diskNukePercent: number;
 }
 /** Project config onto fully-defaulted options. */
 export declare function resolveConfig(config?: Config): Options;
@@ -117,6 +122,32 @@ export declare function normalizePsName(names: unknown): string | undefined;
  * NaN can never slip past a comparison guard (audit run-1).
  */
 export declare function labelNumber(value: string | undefined): number;
+/**
+ * Earliest enforceable expiry timestamp: respects both ledger and label
+ * deadlines and enforces the hard 24h cap from creation even if `expires-at`
+ * is missing or extended past creation + 24h.
+ */
+export declare function effectiveExpiresAt(ledgerCreatedAt: number | undefined, ledgerExpiresAt: number | undefined, rowCreatedAt: number | undefined, rowExpiresAt: number | undefined): number;
+/** Disk usage percentage from total and available bytes, rounded to 0.1% (0..100). */
+export declare function diskUsedPercent(totalBytes: number, freeBytes: number): number;
+/** True when disk usage percentage meets or exceeds the nuclear cleanup threshold. */
+export declare function shouldNukeDisk(usedPercent: number, thresholdPercent?: number): boolean;
+/** Outcome of a nuclear disk-pressure check. */
+export interface DiskPurgeResult {
+    readonly [key: string]: JsonValue;
+    triggered: boolean;
+    usedPercent: number;
+    afterUsedPercent: number;
+    thresholdPercent: number;
+    removed: string[];
+    failed: Array<{
+        container: string;
+        error: string;
+    }>;
+    text: string;
+}
+/** Format a human-readable banner describing a nuclear disk purge. */
+export declare function formatDiskPurgeBanner(purge: DiskPurgeResult): string;
 /**
  * True when a ps row carries this install's ownership token. The prefix and
  * the managed label are forgeable by any same-user podman process; the token
@@ -316,7 +347,7 @@ export declare function recipeIndex(): RecipeRef[];
  */
 export declare function loadRecipe(id: string): string | undefined;
 /** Guide index text: rules, catalog table, recipe list. */
-export declare function guideText(defaultTtlMinutes: number): string;
+export declare function guideText(defaultTtlMinutes: number, diskNukePercent?: number): string;
 /** Host snapshot every create call embeds. */
 export interface HostSnapshot {
     readonly [key: string]: JsonValue;
@@ -327,6 +358,7 @@ export interface HostSnapshot {
     mem: Meminfo;
     diskFreeBytes: number;
     diskTotalBytes: number;
+    diskUsedPercent: number;
     diskPath: string;
     text: string;
 }
@@ -338,6 +370,22 @@ interface StateLedger {
         memoryMb?: number;
     }>;
 }
+/** Internal seam for testing nuclear disk cleanup without a live daemon or full disk. */
+export interface DiskNukeDeps {
+    getDiskUsedPercent?: () => number;
+    list?: (options: Options, signal?: AbortSignal) => Promise<Array<{
+        name: string;
+        createdAt: number;
+        expiresAt: number;
+    }>>;
+    remove?: (container: string, options: Options, signal?: AbortSignal) => Promise<boolean>;
+}
+/**
+ * Check container-storage disk usage and, if at or above `options.diskNukePercent`
+ * (default 90%), mass-delete all managed containers as a nuclear safeguard.
+ * Below threshold this performs only a statfs call and never invokes `podman`.
+ */
+export declare function nukeIfDiskFull(options: Options, signal?: AbortSignal, deps?: DiskNukeDeps): Promise<DiskPurgeResult>;
 /**
  * Register the podman sandbox tools and the prompt section.
  * @param ctx - plugin context with `ctx.tools` and `ctx.systemPrompt`.
