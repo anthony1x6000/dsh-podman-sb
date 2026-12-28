@@ -63,9 +63,11 @@ Rootless-safe by construction — there is no escape hatch to find:
   `~/.kube`, `~/.docker`, `~/.config/podman`) — is refused.
 - Only containers named `dsh-sb-*` carrying this install's ownership token
   are touched; prefix look-alikes with forged labels are invisible.
-- Provisioning is capped: a container count limit, a host memory budget, and
-  always-on per-container cpu/memory limits (see Config). Pulls refuse to
-  start under a 5 GiB storage free-space floor.
+- Provisioning keeps CPU/memory limits (see Config), with no per-container
+  storage quota ceiling and no fixed GiB floor. If container-storage disk usage
+  reaches `diskNukePercent` (default `90%`), the next `podman_*` tool call (and
+  the 60-second sweep) mass-deletes all managed `dsh-sb-*` containers as a
+  nuclear safeguard.
 
 ## Go-to catalog
 
@@ -119,6 +121,7 @@ Patch-row `config:` values (all optional):
 | `maxContainers` | `8` | Max concurrent managed sandboxes |
 | `defaultCpus` | `2` | Per-container CPU limit when the agent sets none |
 | `defaultMemoryMb` | `2048` | Per-container memory limit (MB) when the agent sets none |
+| `diskNukePercent` | `90` | Disk usage percentage that triggers nuclear cleanup of managed containers |
 
 ## Checks
 
