@@ -34,6 +34,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statfsSync, writeFileSync } from 'node:fs'
 import { homedir, cpus as osCpus, loadavg } from 'node:os'
 import { join, resolve } from 'node:path'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer } from 'node:net'
 import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
@@ -82,6 +83,27 @@ export const DEFAULT_DISK_EVICT_PERCENT = 90
 
 /** Default storage usage percentage that triggers Tier 3 nuclear cleanup. */
 export const DEFAULT_DISK_NUKE_PERCENT = 95
+
+/** Tier 1 image prune args: dangling untagged images only — never `-a`/`--all`. */
+export const IMAGE_PRUNE_ARGS = ['image', 'prune', '-f'] as const
+
+/** Tier 1 build-cache prune args: persistent `--mount=type=cache` only — never `-a`/`--all`. */
+export const BUILD_CACHE_PRUNE_ARGS = ['image', 'prune', '-f', '--build-cache'] as const
+
+/** Force-removal args for Podman 5.x (`-tf` is misparsed as `-t f`). */
+export const FORCE_RM_ARGS = ['rm', '-f', '-t', '0'] as const
+
+/** Format a millisecond countdown as a systemd `--on-active` duration (explicit seconds). */
+export function formatSystemdOnActive(remainingMs: number): string {
+  const safeMs = Number.isFinite(remainingMs) ? remainingMs : 0
+  return `${Math.max(1, Math.ceil(safeMs / 1000))}s`
+}
+
+/** Route prefix for the Podman Settings UI API (authenticated Web GUI peers). */
+const SETTINGS_API_PREFIX = '/api/dsh-podman-sb'
+
+/** Max JSON body accepted by settings POST routes. */
+const MAX_SETTINGS_BODY_BYTES = 16 * 1024
 
 /** First host port tried for a desktop container's VNC publish. */
 export const VNC_PORT_BASE = 5901
@@ -512,7 +534,198 @@ export function pruneLedger(state: StateLedger, now: number): StateLedger {
     if (Number.isFinite(entry.createdAt) && entry.createdAt + MAX_TTL_MINUTES * 60_000 + graceMs < now) continue
     containers[name] = entry
   }
-  return { containers }
+  return state.images !== undefined ? { containers, images: { ...state.images } } : { containers }
+}
+
+/** Automatic usage metadata persisted per cached image (never set manually by agents). */
+export interface ImageUsageEntry {
+  lastUsedAt: number
+  refs?: string[]
+}
+
+/** Normalized local image row returned by the Settings UI API and `podman_images`. */
+export interface LocalImageEntry {
+  id: string
+  shortId: string
+  tags: string[]
+  primaryRef: string
+  sizeBytes: number
+  containers: number
+  createdAt: number | null
+  lastUsedAt: number | null
+}
+
+const IMAGE_ID_RE = /^(?:sha256:)?([0-9a-f]{12,64})$/iu
+
+/** Normalize a container image ID (strip optional `sha256:`, lowercase); undefined if invalid. */
+export function normalizeImageId(id: unknown): string | undefined {
+  if (typeof id !== 'string') return undefined
+  const trimmed = id.trim()
+  const match = IMAGE_ID_RE.exec(trimmed)
+  return match === null ? undefined : match[1].toLowerCase()
+}
+
+/** Strict check for image IDs passed to destructive settings routes (rejects flags/wildcards). */
+export function isValidImageId(id: unknown): id is string {
+  return normalizeImageId(id) !== undefined
+}
+
+/**
+ * Extract unique repo:tag strings from a `podman images --format json` row.
+ * Podman 5.7+ reports `RepoTags: null` and places tags in `Names`.
+ */
+export function parseImageTags(row: Record<string, unknown>): string[] {
+  const seen = new Set<string>()
+  const pushList = (value: unknown): void => {
+    if (!Array.isArray(value)) return
+    for (const item of value) {
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (trimmed.length === 0 || trimmed === '<none>:<none>') continue
+      seen.add(trimmed)
+    }
+  }
+  pushList(row.RepoTags)
+  pushList(row.Names)
+  return [...seen]
+}
+
+/** Normalize an image tag/ref lookup key. */
+function normalizeImageRef(ref: string): string {
+  return ref.trim().toLowerCase()
+}
+
+/**
+ * Return a new StateLedger recording automatic image usage at `nowMs`.
+ * Keys by normalized image ID when known (else normalized ref) and never
+ * moves `lastUsedAt` backwards.
+ */
+export function recordImageUsedInState(
+  state: StateLedger,
+  imageId: string | undefined,
+  refs: readonly string[],
+  nowMs: number,
+): StateLedger {
+  const cleanRefs = [...new Set(refs.map((r) => r.trim()).filter((r) => r.length > 0 && r !== '<none>:<none>'))]
+  const normId = normalizeImageId(imageId)
+  const key = normId !== undefined
+    ? `id:${normId}`
+    : cleanRefs.length > 0
+      ? `ref:${normalizeImageRef(cleanRefs[0])}`
+      : undefined
+  if (key === undefined || !Number.isFinite(nowMs) || nowMs <= 0) return state
+  const images: Record<string, ImageUsageEntry> = { ...(state.images ?? {}) }
+  const prev = images[key]
+  const mergedRefs = [...new Set([...(prev?.refs ?? []), ...cleanRefs])]
+  const lastUsedAt = Math.max(prev?.lastUsedAt ?? 0, nowMs)
+  images[key] = mergedRefs.length > 0 ? { lastUsedAt, refs: mergedRefs } : { lastUsedAt }
+  return { ...state, images }
+}
+
+/** Resolve the newest recorded `lastUsedAt` for an image by ID or any tag/ref. */
+export function resolveImageLastUsedAt(
+  state: StateLedger,
+  imageId: string | undefined,
+  refs: readonly string[],
+): number | null {
+  const images = state.images
+  if (images === undefined) return null
+  const normId = normalizeImageId(imageId)
+  const refKeys = new Set(refs.map(normalizeImageRef).filter((r) => r.length > 0))
+  let best = 0
+  for (const [key, entry] of Object.entries(images)) {
+    if (!Number.isFinite(entry?.lastUsedAt) || entry.lastUsedAt <= 0) continue
+    let matched = false
+    if (normId !== undefined && key.startsWith('id:')) {
+      const storedId = key.slice(3)
+      if (storedId === normId || storedId.startsWith(normId) || normId.startsWith(storedId)) matched = true
+    }
+    if (!matched && key.startsWith('ref:') && refKeys.has(key.slice(4))) matched = true
+    if (!matched && Array.isArray(entry.refs) && entry.refs.some((r) => refKeys.has(normalizeImageRef(r)))) {
+      matched = true
+    }
+    if (matched && entry.lastUsedAt > best) best = entry.lastUsedAt
+  }
+  return best > 0 ? best : null
+}
+
+/** Remove ledger usage entries matching a deleted image ID or its tags. */
+function removeImageFromState(state: StateLedger, imageId: string, refs: readonly string[]): StateLedger {
+  if (state.images === undefined) return state
+  const normId = normalizeImageId(imageId)
+  const refKeys = new Set(refs.map(normalizeImageRef).filter((r) => r.length > 0))
+  const nextImages: Record<string, ImageUsageEntry> = {}
+  for (const [key, entry] of Object.entries(state.images)) {
+    const idMatch = normId !== undefined && key.startsWith('id:') && (key.slice(3) === normId || key.slice(3).startsWith(normId) || normId.startsWith(key.slice(3)))
+    const refMatch = key.startsWith('ref:') && refKeys.has(key.slice(4))
+    if (!idMatch && !refMatch) nextImages[key] = entry
+  }
+  return { ...state, images: nextImages }
+}
+
+/** Convert `podman images --format json` rows into sorted {@link LocalImageEntry} records. */
+export function formatImageInventory(
+  rows: readonly Record<string, unknown>[],
+  state: StateLedger,
+): LocalImageEntry[] {
+  const entries: LocalImageEntry[] = rows.map((row) => {
+    const rawId = typeof row.Id === 'string' ? row.Id : ''
+    const id = normalizeImageId(rawId) ?? rawId.replace(/^sha256:/iu, '')
+    const shortId = id.slice(0, 12)
+    const tags = parseImageTags(row)
+    const primaryRef = tags[0] ?? '(untagged)'
+    const sizeBytes = typeof row.Size === 'number' && Number.isFinite(row.Size) && row.Size >= 0 ? row.Size : 0
+    const containers = typeof row.Containers === 'number' && Number.isFinite(row.Containers) && row.Containers > 0
+      ? Math.floor(row.Containers)
+      : 0
+    let createdAt: number | null = null
+    if (typeof row.Created === 'number' && Number.isFinite(row.Created) && row.Created > 0) {
+      createdAt = row.Created > 1e12 ? row.Created : row.Created * 1000
+    } else if (typeof row.CreatedAt === 'string') {
+      const parsed = Date.parse(row.CreatedAt)
+      if (Number.isFinite(parsed) && parsed > 0) createdAt = parsed
+    }
+    return {
+      id,
+      shortId,
+      tags,
+      primaryRef,
+      sizeBytes,
+      containers,
+      createdAt,
+      lastUsedAt: resolveImageLastUsedAt(state, id, tags),
+    }
+  })
+  return entries.sort((a, b) => {
+    const usedA = a.lastUsedAt ?? 0
+    const usedB = b.lastUsedAt ?? 0
+    if (usedA !== usedB) return usedB - usedA
+    const createdA = a.createdAt ?? 0
+    const createdB = b.createdAt ?? 0
+    if (createdA !== createdB) return createdB - createdA
+    return a.primaryRef.localeCompare(b.primaryRef)
+  })
+}
+
+/** Defense-in-depth same-origin check for settings API routes (paired with `auth: 'required'`). */
+export function isAllowedImageRouteRequest(request: {
+  method?: string
+  headers: Record<string, string | string[] | undefined>
+}): boolean {
+  if (request.headers['sec-fetch-site'] === 'cross-site') return false
+  const host = request.headers.host
+  const rawOrigin = request.headers.origin
+  const origin = typeof rawOrigin === 'string' ? rawOrigin : undefined
+  if (origin !== undefined) {
+    if (typeof host !== 'string' || host === '') return false
+    try {
+      const hostUrl = new URL(`http://${host}`)
+      if (new URL(origin).host !== hostUrl.host) return false
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 /** Sum of memory the install's live sandboxes claim (ledger source of truth). */
@@ -1081,8 +1294,9 @@ export function guideText(
   return [
     'Podman sandboxes. Rootless, throwaway, any distro. Default TTL '
       + `${defaultTtlMinutes}m, hard cap 24h from creation (extend with podman_extend).`,
-    'No per-container storage quota ceiling. Tiered disk reclaim: '
-      + `${warn}% warn, ${prune}% prune (stopped/expired + dangling images + build cache), `
+    'Tagged local images are kept indefinitely to save bandwidth (manage/delete stale ones in Settings → Podman). '
+      + 'No per-container storage quota ceiling. Tiered disk reclaim: '
+      + `${warn}% warn, ${prune}% prune (stopped/expired + dangling images only + build cache), `
       + `${evict}% evict largest/oldest live containers down to <${target}%, `
       + `${nuke}% nuclear wipe of all managed containers.`,
     'Stay in workspace-write — podman_* tools run outside the bash sandbox, no danger-full-access needed.',
@@ -1254,6 +1468,7 @@ async function listManaged(options: Options, signal?: AbortSignal, includeSize =
 /** TTL ledger entries surviving crashes; label is the fallback source. */
 interface StateLedger {
   containers: Record<string, { createdAt: number; expiresAt: number; memoryMb?: number }>
+  images?: Record<string, ImageUsageEntry>
 }
 
 /** This install's ownership token; stamped on every container we create. */
@@ -1290,9 +1505,13 @@ function writeState(options: Options, state: StateLedger): void {
 function readState(options: Options): StateLedger {
   try {
     const parsed = JSON.parse(readFileSync(join(options.dataDir, 'state.json'), 'utf8')) as StateLedger
-    return parsed !== null && typeof parsed === 'object' && parsed.containers !== null && typeof parsed.containers === 'object'
-      ? parsed
-      : { containers: {} }
+    if (parsed !== null && typeof parsed === 'object' && parsed.containers !== null && typeof parsed.containers === 'object') {
+      const images = parsed.images !== null && typeof parsed.images === 'object' && !Array.isArray(parsed.images)
+        ? parsed.images
+        : undefined
+      return images !== undefined ? { containers: parsed.containers, images } : { containers: parsed.containers }
+    }
+    return { containers: {} }
   } catch {
     return { containers: {} }
   }
@@ -1311,7 +1530,7 @@ async function cancelTimer(container: string): Promise<void> {
 
 /**
  * Arm the transient kill timer: `systemd-run --user --on-active=<remaining>`
- * runs `podman rm -tf` at the deadline. Survives DSH restarts by design.
+ * runs `podman rm -f -t 0` at the deadline. Survives DSH restarts by design.
  * @param container - full container name.
  * @param expiresAt - epoch ms deadline.
  * @param options - resolved options (CLI to kill with).
@@ -1321,8 +1540,8 @@ async function armTimer(container: string, expiresAt: number, options: Options):
   const base = timerUnitBase(container)
   // The unit retries its rm: a busy storage lock at fire time must not end
   // enforcement (audit run-1).
-  const kill = `i=0; until ${options.containerCLI} rm -tf ${container}; do i=$((i+1)); [ "$i" -ge 5 ] && exit 1; sleep 10; done`
-  const argv = ['--user', '--on-active', String(remaining), '--unit', base, '/bin/sh', '-c', kill]
+  const kill = `i=0; until ${options.containerCLI} ${FORCE_RM_ARGS.join(' ')} ${container}; do i=$((i+1)); [ "$i" -ge 5 ] && exit 1; sleep 10; done`
+  const argv = ['--user', '--on-active', formatSystemdOnActive(remaining), '--unit', base, '/bin/sh', '-c', kill]
   const arm = async (): Promise<void> => {
     await execFileAsync('systemd-run', argv, { timeout: 10_000 })
   }
@@ -1421,7 +1640,7 @@ async function runReclaimIfDiskHigh(
   const removeFn = deps?.remove ?? (async (container: string, opts: Options, sig?: AbortSignal) => {
     await cancelTimer(container)
     try {
-      await podman(opts, ['rm', '-tf', container], sig, 60_000)
+      await podman(opts, [...FORCE_RM_ARGS, container], sig, 60_000)
       return true
     } catch (error: unknown) {
       if (await containerExists(opts, container, sig)) throw error
@@ -1430,7 +1649,7 @@ async function runReclaimIfDiskHigh(
   })
   const pruneImagesFn = deps?.pruneImages ?? (async (opts: Options, sig?: AbortSignal) => {
     try {
-      await podman(opts, ['image', 'prune', '-f'], sig, 120_000)
+      await podman(opts, [...IMAGE_PRUNE_ARGS], sig, 120_000)
       return true
     } catch (error: unknown) {
       console.warn(`[podman-sb] image prune failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -1439,7 +1658,7 @@ async function runReclaimIfDiskHigh(
   })
   const pruneBuildCacheFn = deps?.pruneBuildCache ?? (async (opts: Options, sig?: AbortSignal) => {
     try {
-      await podman(opts, ['image', 'prune', '-f', '--build-cache'], sig, 120_000)
+      await podman(opts, [...BUILD_CACHE_PRUNE_ARGS], sig, 120_000)
       return true
     } catch (error: unknown) {
       console.warn(`[podman-sb] build cache prune skipped: ${error instanceof Error ? error.message : String(error)}`)
@@ -1567,7 +1786,7 @@ async function sweepOnce(options: Options, signal?: AbortSignal, checkDisk = tru
     if (now >= expiresAt) {
       await cancelTimer(row.name)
       try {
-        await podman(options, ['rm', '-tf', row.name], signal)
+        await podman(options, [...FORCE_RM_ARGS, row.name], signal)
       } catch (error: unknown) {
         // Keep the ledger entry unless the container is really gone: a failed
         // rm must not end enforcement (audit run-1).
@@ -1637,13 +1856,53 @@ async function usedDesktopPorts(options: Options, signal?: AbortSignal): Promise
 }
 
 /** Ensure an image exists locally; pull when missing. Light by default. */
-async function ensureImage(options: Options, image: string, signal?: AbortSignal): Promise<string> {
+/** Inspect `imageRef` and persist an automatic `lastUsedAt` bump in `state.json`. */
+async function recordImageUsed(
+  options: Options,
+  imageRef: string,
+  signal?: AbortSignal,
+  nowMs = Date.now(),
+): Promise<void> {
+  let imageId: string | undefined
+  const refs = [imageRef]
+  try {
+    const { stdout } = await podman(options, ['image', 'inspect', imageRef, '--format', 'json'], signal, 30_000)
+    const parsed = JSON.parse(stdout) as Array<Record<string, unknown>>
+    const row = Array.isArray(parsed) ? parsed[0] : undefined
+    if (row !== undefined && typeof row === 'object') {
+      imageId = typeof row.Id === 'string' ? row.Id : undefined
+      refs.push(...parseImageTags(row))
+    }
+  } catch { /* fall back to recording by ref */ }
+  try {
+    const latest = readState(options)
+    writeState(options, recordImageUsedInState(latest, imageId, refs, nowMs))
+  } catch (error: unknown) {
+    console.warn(`[podman-sb] failed to record image usage for ${imageRef}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/** List raw `podman images --format json` rows. */
+async function listRawImages(options: Options, signal?: AbortSignal): Promise<Array<Record<string, unknown>>> {
+  const { stdout } = await podman(options, ['images', '--format', 'json'], signal, 60_000)
+  try {
+    const parsed = JSON.parse(stdout) as unknown
+    return Array.isArray(parsed) ? parsed as Array<Record<string, unknown>> : []
+  } catch {
+    return []
+  }
+}
+
+/** Ensure an image exists locally; pull when missing. Light by default. */
+async function ensureImage(options: Options, image: string, signal?: AbortSignal, recordUsage = true): Promise<string> {
   try {
     await podman(options, ['image', 'inspect', image], signal, 30_000)
+    if (recordUsage) await recordImageUsed(options, image, signal)
     return 'cached'
   } catch { /* not local yet */ }
   await guardDiskForWrite(options, signal)
   await podman(options, ['pull', image], signal, 600_000)
+  if (recordUsage) await recordImageUsed(options, image, signal)
   return 'pulled'
 }
 
@@ -1843,8 +2102,11 @@ async function execInContainer(
 async function removeManagedContainer(options: Options, container: string, signal?: AbortSignal): Promise<void> {
   await cancelTimer(container)
   try {
-    await podman(options, ['rm', '-tf', container], signal, 60_000)
-  } catch { /* already gone: state cleanup still runs */ }
+    await podman(options, [...FORCE_RM_ARGS, container], signal, 60_000)
+  } catch (error: unknown) {
+    // Only drop ledger state when the container is actually gone.
+    if (await containerExists(options, container, signal)) throw error
+  }
   const state = readState(options)
   delete state.containers[container]
   writeState(options, state)
@@ -1888,6 +2150,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       + `Default lifetime ${options.defaultTtlMinutes} minutes, hard max 24h from creation. `
       + 'No per-container storage quota; tiered disk reclaim runs automatically '
       + `(${options.diskWarnPercent}% warn, ${options.diskPrunePercent}% prune, ${options.diskEvictPercent}% evict to <${options.diskTargetPercent}%, ${options.diskNukePercent}% nuke). Read `
+      + 'Tagged local images are kept indefinitely for reuse; stale images are removed manually in Settings → Podman. '
       + 'podman_host_resources before provisioning anything heavy. Call '
       + 'podman_guide for the image catalog and premade recipes (KDE Plasma desktop '
       + 'for dsh-cu, Node LTS + pnpm, flatpak/flathub, and more).',
@@ -2080,6 +2343,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         stdout = failure.stdout ?? ''
         stderr = failure.stderr ?? ''
       }
+      if (exitCode === 0) await recordImageUsed(options, spec.tag, exec.signal)
       const body = [
         ...(diskPurge.triggered ? [diskPurge.text] : []),
         stdout.length > 0 ? truncateIo(stdout) : '',
@@ -2376,23 +2640,30 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(_args, exec): Promise<JsonValue> {
       const diskPurge = await reclaimIfDiskHigh(options, exec.signal)
-      const { stdout } = await podman(options, ['images', '--format', 'json'], exec.signal, 60_000)
-      let images: Array<{ RepoTags?: string[], Size?: number }> = []
-      try {
-        images = JSON.parse(stdout) as Array<{ RepoTags?: string[], Size?: number }>
-      } catch { /* empty table */ }
-      const cached = images.map((image) => ({
-        ref: image.RepoTags?.[0] ?? '(untagged)',
-        sizeBytes: image.Size ?? 0,
+      const rawImages = await listRawImages(options, exec.signal)
+      const inventory = formatImageInventory(rawImages, readState(options))
+      const cached = inventory.map((image) => ({
+        id: image.shortId,
+        ref: image.primaryRef,
+        tags: image.tags,
+        sizeBytes: image.sizeBytes,
+        containers: image.containers,
+        lastUsedAt: image.lastUsedAt,
       }))
       const catalogPresence = Object.entries(CATALOG).map(([alias, entry]) => ({
         alias,
         image: entry.image,
-        cached: cached.some((row) => row.ref === entry.image || row.ref === `${entry.image}:latest`),
+        cached: inventory.some((row) =>
+          row.tags.some((tag) => tag === entry.image || tag === `${entry.image}:latest`),
+        ),
       }))
       const lines = [
         ...(diskPurge.triggered ? [diskPurge.text] : []),
-        ...cached.map((row) => `${row.ref}  ${humanBytes(row.sizeBytes)}`),
+        ...inventory.map((row) => {
+          const used = row.lastUsedAt !== null ? `  last used ${new Date(row.lastUsedAt).toISOString()}` : ''
+          const inUse = row.containers > 0 ? `  [${row.containers} container(s)]` : ''
+          return `${row.primaryRef}  ${humanBytes(row.sizeBytes)}${inUse}${used}`
+        }),
         ...catalogPresence.map((row) => `${row.cached ? '[cached] ' : '[missing] '}${row.alias} → ${row.image}`),
       ]
       return {
@@ -2440,7 +2711,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   sweepInterval.unref?.()
   const dispose = () => clearInterval(sweepInterval)
   const effectful = (ctx as unknown as { effect?: (fn: () => () => void) => unknown }).effect
-  if (typeof effectful === 'function') effectful.call(ctx, () => { dispose(); return dispose })
+  if (typeof effectful === 'function') effectful.call(ctx, () => dispose)
+  registerSettingsRoutes(ctx, options)
   // Guide agents back to podman_* tools when sandboxed bash tries running podman directly.
   const on = (ctx as unknown as {
     on?: (event: string, listener: (exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) => unknown
@@ -2471,10 +2743,178 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Warm pull keeps the two defaults cached; failures surface on first create.
   if (options.warmPull) {
     for (const entry of Object.values(CATALOG).filter((candidate) => candidate.warm)) {
-      ensureImage(options, entry.image).catch((error: unknown) => {
+      ensureImage(options, entry.image, undefined, false).catch((error: unknown) => {
         console.warn(`[podman-sb] warm pull ${entry.image}: ${error instanceof Error ? error.message : String(error)}`)
       })
     }
+  }
+}
+
+interface WebServerLike {
+  register(route: {
+    kind: 'exact'
+    path: string
+    handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>
+  }): () => void
+}
+
+function writeJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body)
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.setHeader('content-length', Buffer.byteLength(payload))
+  res.end(payload)
+}
+
+function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > MAX_SETTINGS_BODY_BYTES) {
+        reject(new Error('request body too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (chunks.length === 0) {
+        resolve({})
+        return
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          resolve(parsed as Record<string, unknown>)
+        } else {
+          reject(new Error('invalid json object'))
+        }
+      } catch {
+        reject(new Error('invalid json'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+/** Optionally mount Settings UI routes when `webServer` is available (no hard CLI dependency). */
+function registerSettingsRoutes(ctx: Context, options: Options): void {
+  let registered = false
+  const mount = (hostCtx: unknown): void => {
+    if (registered) return
+    const getter = (hostCtx as { get?: (key: string) => unknown }).get
+    const server = typeof getter === 'function' ? getter.call(hostCtx, 'webServer') as WebServerLike | undefined : undefined
+    if (server === undefined || typeof server.register !== 'function') return
+    registered = true
+    const effectful = (hostCtx as { effect?: (fn: () => () => void) => unknown }).effect
+    const attach = (): () => void => {
+      const disposers = [
+        server.register({
+          kind: 'exact',
+          path: `${SETTINGS_API_PREFIX}/images`,
+          handler: async (req, res) => {
+            if (req.method !== 'GET') {
+              res.setHeader('allow', 'GET')
+              writeJson(res, 405, { error: 'method not allowed' })
+              return
+            }
+            if (!isAllowedImageRouteRequest(req)) {
+              writeJson(res, 403, { error: 'cross-site request forbidden' })
+              return
+            }
+            try {
+              const rawImages = await listRawImages(options)
+              const images = formatImageInventory(rawImages, readState(options))
+              const snapshot = hostSnapshot()
+              writeJson(res, 200, {
+                images,
+                disk: {
+                  usedPercent: snapshot.diskUsedPercent,
+                  totalBytes: snapshot.diskTotalBytes,
+                  freeBytes: snapshot.diskFreeBytes,
+                  thresholds: {
+                    warn: options.diskWarnPercent,
+                    target: options.diskTargetPercent,
+                    prune: options.diskPrunePercent,
+                    evict: options.diskEvictPercent,
+                    nuke: options.diskNukePercent,
+                  },
+                },
+                now: Date.now(),
+              })
+            } catch (error: unknown) {
+              writeJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
+            }
+          },
+        }),
+        server.register({
+          kind: 'exact',
+          path: `${SETTINGS_API_PREFIX}/images/remove`,
+          handler: async (req, res) => {
+            if (req.method !== 'POST') {
+              res.setHeader('allow', 'POST')
+              writeJson(res, 405, { error: 'method not allowed' })
+              return
+            }
+            if (!isAllowedImageRouteRequest(req)) {
+              writeJson(res, 403, { error: 'cross-site request forbidden' })
+              return
+            }
+            let body: Record<string, unknown>
+            try {
+              body = await readJsonBody(req)
+            } catch {
+              writeJson(res, 400, { error: 'invalid request body' })
+              return
+            }
+            const normId = normalizeImageId(body.id)
+            if (normId === undefined) {
+              writeJson(res, 400, { error: 'invalid image id' })
+              return
+            }
+            try {
+              const rawImages = await listRawImages(options)
+              const inventory = formatImageInventory(rawImages, readState(options))
+              const match = inventory.find((row) =>
+                row.id === normId || row.id.startsWith(normId) || normId.startsWith(row.id),
+              )
+              if (match === undefined) {
+                writeJson(res, 404, { error: `image ${normId.slice(0, 12)} not found` })
+                return
+              }
+              if (match.containers > 0) {
+                writeJson(res, 409, {
+                  error: `image ${match.primaryRef} is used by ${match.containers} container(s); remove those containers first`,
+                })
+                return
+              }
+              await podman(options, ['rmi', match.id], undefined, 60_000)
+              const latest = readState(options)
+              writeState(options, removeImageFromState(latest, match.id, match.tags))
+              writeJson(res, 200, { ok: true, id: match.id })
+            } catch (error: unknown) {
+              writeJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
+            }
+          },
+        }),
+      ]
+      return () => {
+        for (const dispose of disposers) dispose()
+      }
+    }
+    if (typeof effectful === 'function') effectful.call(hostCtx, attach)
+    else attach()
+  }
+
+  const injectable = (ctx as unknown as { inject?: (deps: string[], fn: (c: unknown) => void) => unknown }).inject
+  if (typeof injectable === 'function') {
+    injectable.call(ctx, ['webServer'], mount)
+    mount(ctx)
+  } else {
+    mount(ctx)
   }
 }
 

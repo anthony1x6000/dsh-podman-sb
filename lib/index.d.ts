@@ -22,6 +22,14 @@ export declare const DEFAULT_DISK_PRUNE_PERCENT = 85;
 export declare const DEFAULT_DISK_EVICT_PERCENT = 90;
 /** Default storage usage percentage that triggers Tier 3 nuclear cleanup. */
 export declare const DEFAULT_DISK_NUKE_PERCENT = 95;
+/** Tier 1 image prune args: dangling untagged images only — never `-a`/`--all`. */
+export declare const IMAGE_PRUNE_ARGS: readonly ["image", "prune", "-f"];
+/** Tier 1 build-cache prune args: persistent `--mount=type=cache` only — never `-a`/`--all`. */
+export declare const BUILD_CACHE_PRUNE_ARGS: readonly ["image", "prune", "-f", "--build-cache"];
+/** Force-removal args for Podman 5.x (`-tf` is misparsed as `-t f`). */
+export declare const FORCE_RM_ARGS: readonly ["rm", "-f", "-t", "0"];
+/** Format a millisecond countdown as a systemd `--on-active` duration (explicit seconds). */
+export declare function formatSystemdOnActive(remainingMs: number): string;
 /** First host port tried for a desktop container's VNC publish. */
 export declare const VNC_PORT_BASE = 5901;
 /** First host port tried for a desktop container's noVNC publish. */
@@ -199,6 +207,46 @@ export declare function formatDiskPurgeBanner(purge: DiskPurgeResult): string;
 export declare function ownsRow(labels: Record<string, string>, token: string): boolean;
 /** Drop ledger entries whose container cannot exist anymore (audit run-1). */
 export declare function pruneLedger(state: StateLedger, now: number): StateLedger;
+/** Automatic usage metadata persisted per cached image (never set manually by agents). */
+export interface ImageUsageEntry {
+    lastUsedAt: number;
+    refs?: string[];
+}
+/** Normalized local image row returned by the Settings UI API and `podman_images`. */
+export interface LocalImageEntry {
+    id: string;
+    shortId: string;
+    tags: string[];
+    primaryRef: string;
+    sizeBytes: number;
+    containers: number;
+    createdAt: number | null;
+    lastUsedAt: number | null;
+}
+/** Normalize a container image ID (strip optional `sha256:`, lowercase); undefined if invalid. */
+export declare function normalizeImageId(id: unknown): string | undefined;
+/** Strict check for image IDs passed to destructive settings routes (rejects flags/wildcards). */
+export declare function isValidImageId(id: unknown): id is string;
+/**
+ * Extract unique repo:tag strings from a `podman images --format json` row.
+ * Podman 5.7+ reports `RepoTags: null` and places tags in `Names`.
+ */
+export declare function parseImageTags(row: Record<string, unknown>): string[];
+/**
+ * Return a new StateLedger recording automatic image usage at `nowMs`.
+ * Keys by normalized image ID when known (else normalized ref) and never
+ * moves `lastUsedAt` backwards.
+ */
+export declare function recordImageUsedInState(state: StateLedger, imageId: string | undefined, refs: readonly string[], nowMs: number): StateLedger;
+/** Resolve the newest recorded `lastUsedAt` for an image by ID or any tag/ref. */
+export declare function resolveImageLastUsedAt(state: StateLedger, imageId: string | undefined, refs: readonly string[]): number | null;
+/** Convert `podman images --format json` rows into sorted {@link LocalImageEntry} records. */
+export declare function formatImageInventory(rows: readonly Record<string, unknown>[], state: StateLedger): LocalImageEntry[];
+/** Defense-in-depth same-origin check for settings API routes (paired with `auth: 'required'`). */
+export declare function isAllowedImageRouteRequest(request: {
+    method?: string;
+    headers: Record<string, string | string[] | undefined>;
+}): boolean;
 /**
  * Deterministic resource ceiling for one container: defaults fill omissions,
  * host facts bound the ask (audit run-1: unbounded provisioning).
@@ -412,6 +460,7 @@ interface StateLedger {
         expiresAt: number;
         memoryMb?: number;
     }>;
+    images?: Record<string, ImageUsageEntry>;
 }
 /** Internal seam for testing tiered disk reclamation without a live daemon or full disk. */
 export interface DiskReclaimDeps {
