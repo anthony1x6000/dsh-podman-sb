@@ -1,13 +1,17 @@
 // ponytail: the smallest check that fails if the naming, TTL, safety, or
 // packaging rules break. Run: `node --experimental-strip-types selfcheck.ts`.
 import assert from 'node:assert'
-import { readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import semver from 'semver'
 import {
   CATALOG,
+  DEFAULT_DISK_EVICT_PERCENT,
   DEFAULT_DISK_NUKE_PERCENT,
+  DEFAULT_DISK_PRUNE_PERCENT,
+  DEFAULT_DISK_TARGET_PERCENT,
+  DEFAULT_DISK_WARN_PERCENT,
   DEFAULT_TTL_MINUTES,
   HARDENED_PIDS_LIMIT,
   HARDENED_TMPFS,
@@ -23,6 +27,7 @@ import {
   clampPidsLimit,
   clampExpiry,
   containerName,
+  diskReclaimTier,
   diskUsedPercent,
   effectiveExpiresAt,
   formatDiskPurgeBanner,
@@ -37,9 +42,11 @@ import {
   nukeIfDiskFull,
   ownsRow,
   parseContainerSpec,
+  parseRwSizeBytes,
   pruneLedger,
   parseMeminfo,
   portSpec,
+  reclaimIfDiskHigh,
   recipeIndex,
   remainingMs,
   resolveConfig,
@@ -47,6 +54,7 @@ import {
   resolveSessionCwd,
   safeMount,
   shouldNukeDisk,
+  sortEvictionCandidates,
   timerUnitBase,
   ttlText,
   validateNetwork,
@@ -348,20 +356,57 @@ assert.strictEqual(mem.swapFreeBytes, 1500000 * 1024)
 assert.strictEqual(humanBytes(1024), '1.0 KiB')
 assert.strictEqual(humanBytes(3 * 1024 ** 3), '3.0 GiB')
 
-// ── storage policy: no container ceiling, hard 24h cap, 90% nuclear purge ──
-assert.strictEqual(DEFAULT_DISK_NUKE_PERCENT, 90)
-assert.strictEqual(resolveConfig().diskNukePercent, 90)
-assert.strictEqual(resolveConfig({ diskNukePercent: 85 }).diskNukePercent, 85)
-assert.strictEqual(resolveConfig({ diskNukePercent: 0 }).diskNukePercent, 90, 'zero disables nothing; falls back to 90')
-assert.strictEqual(resolveConfig({ diskNukePercent: 150 }).diskNukePercent, 90)
+// ── storage policy: no container ceiling, hard 24h cap, tiered reclaim ────
+assert.strictEqual(DEFAULT_DISK_WARN_PERCENT, 80)
+assert.strictEqual(DEFAULT_DISK_TARGET_PERCENT, 82)
+assert.strictEqual(DEFAULT_DISK_PRUNE_PERCENT, 85)
+assert.strictEqual(DEFAULT_DISK_EVICT_PERCENT, 90)
+assert.strictEqual(DEFAULT_DISK_NUKE_PERCENT, 95)
+const defaultCfg = resolveConfig()
+assert.strictEqual(defaultCfg.diskWarnPercent, 80)
+assert.strictEqual(defaultCfg.diskTargetPercent, 82)
+assert.strictEqual(defaultCfg.diskPrunePercent, 85)
+assert.strictEqual(defaultCfg.diskEvictPercent, 90)
+assert.strictEqual(defaultCfg.diskNukePercent, 95)
+const loweredNuke = resolveConfig({ diskNukePercent: 80 })
+assert.strictEqual(loweredNuke.diskNukePercent, 80)
+assert.strictEqual(loweredNuke.diskEvictPercent, 80, 'thresholds stay ordered when nuke is lowered')
+assert.strictEqual(loweredNuke.diskPrunePercent, 80)
+assert.strictEqual(loweredNuke.diskTargetPercent, 80)
+assert.strictEqual(loweredNuke.diskWarnPercent, 80)
+assert.strictEqual(resolveConfig({ diskNukePercent: 0 }).diskNukePercent, 95, 'zero disables nothing; falls back to 95')
+assert.strictEqual(resolveConfig({ diskNukePercent: 150 }).diskNukePercent, 95)
 assert.strictEqual(diskUsedPercent(1000, 100), 90)
 assert.strictEqual(diskUsedPercent(1000, 101), 89.9)
 assert.strictEqual(diskUsedPercent(1000, 0), 100)
 assert.strictEqual(diskUsedPercent(1000, 1500), 0)
 assert.strictEqual(diskUsedPercent(0, 0), 0)
-assert.strictEqual(shouldNukeDisk(89.9, 90), false)
-assert.strictEqual(shouldNukeDisk(90, 90), true)
-assert.strictEqual(shouldNukeDisk(95.4, 90), true)
+assert.strictEqual(shouldNukeDisk(94.9, 95), false)
+assert.strictEqual(shouldNukeDisk(95, 95), true)
+assert.strictEqual(shouldNukeDisk(97.4, 95), true)
+assert.strictEqual(diskReclaimTier(84.9, defaultCfg), 'none')
+assert.strictEqual(diskReclaimTier(85, defaultCfg), 'prune')
+assert.strictEqual(diskReclaimTier(89.9, defaultCfg), 'prune')
+assert.strictEqual(diskReclaimTier(90, defaultCfg), 'evict')
+assert.strictEqual(diskReclaimTier(94.9, defaultCfg), 'evict')
+assert.strictEqual(diskReclaimTier(95, defaultCfg), 'nuke')
+
+// ps -s writable size parsing and eviction ordering (largest rwSize, then oldest createdAt)
+assert.strictEqual(parseRwSizeBytes({ Size: { rootFsSize: 500, rwSize: 1234 } }), 1234)
+assert.strictEqual(parseRwSizeBytes({ SizeRw: 4321 }), 4321)
+assert.strictEqual(parseRwSizeBytes({ Size: { rwSize: -1 } }), 0)
+assert.strictEqual(parseRwSizeBytes({}), 0)
+const sorted = sortEvictionCandidates([
+  { name: 'dsh-sb-small-old', state: 'running', createdAt: now - 10_000, expiresAt: now + 60_000, rwSizeBytes: 100 },
+  { name: 'dsh-sb-big-new', state: 'running', createdAt: now - 1_000, expiresAt: now + 60_000, rwSizeBytes: 900 },
+  { name: 'dsh-sb-big-old', state: 'running', createdAt: now - 20_000, expiresAt: now + 60_000, rwSizeBytes: 900 },
+  { name: 'dsh-sb-small-new', state: 'running', createdAt: now - 500, expiresAt: now + 60_000, rwSizeBytes: 100 },
+])
+assert.deepStrictEqual(
+  sorted.map((r) => r.name),
+  ['dsh-sb-big-old', 'dsh-sb-big-new', 'dsh-sb-small-old', 'dsh-sb-small-new'],
+  'eviction sorts largest rwSize first, then oldest createdAt',
+)
 
 // no --storage-opt ceiling in run/build args
 assert.ok(!base.some((a) => a.includes('--storage-opt')), 'run args impose no storage quota ceiling')
@@ -386,22 +431,108 @@ assert.strictEqual(
   'earlier of ledger and label wins',
 )
 
-// nuclear purge: silent below threshold, removes all managed containers at >= 90%
-let nukeCalls = 0
-const belowResult = await nukeIfDiskFull(
-  resolveConfig({ dataDir: join(fixture, 'nuke-below') }),
+// tiered reclaim: silent below 85%
+let reclaimCalls = 0
+const belowResult = await reclaimIfDiskHigh(
+  resolveConfig({ dataDir: join(fixture, 'reclaim-below') }),
   undefined,
   {
-    getDiskUsedPercent: () => 89.9,
-    list: async () => { nukeCalls += 1; return [] },
-    remove: async () => { nukeCalls += 1; return true },
+    getDiskUsedPercent: () => 84.9,
+    list: async () => { reclaimCalls += 1; return [] },
+    remove: async () => { reclaimCalls += 1; return true },
+    pruneImages: async () => { reclaimCalls += 1; return true },
+    pruneBuildCache: async () => { reclaimCalls += 1; return true },
   },
 )
 assert.strictEqual(belowResult.triggered, false)
-assert.strictEqual(nukeCalls, 0, 'below threshold does not list or delete containers')
+assert.strictEqual(belowResult.tier, 'none')
+assert.strictEqual(reclaimCalls, 0, 'below prune threshold does not call podman')
 
+// Tier 1 (85..89.9%): removes stopped/expired + prunes dangling images & build cache, spares live containers
+const pruneRemoved: string[] = []
+let imgPruned = false
+let cachePruned = false
+const prunePcts = [86.5, 79.0]
+let pruneIdx = 0
+const pruneResult = await reclaimIfDiskHigh(
+  resolveConfig({ dataDir: join(fixture, 'reclaim-prune') }),
+  undefined,
+  {
+    getDiskUsedPercent: () => prunePcts[Math.min(pruneIdx++, prunePcts.length - 1)],
+    list: async () => [
+      { name: 'dsh-sb-live', state: 'running', createdAt: now, expiresAt: now + 60_000, rwSizeBytes: 5000 },
+      { name: 'dsh-sb-stopped', state: 'exited', createdAt: now, expiresAt: now + 60_000, rwSizeBytes: 100 },
+      { name: 'dsh-sb-expired', state: 'running', createdAt: now - 10_000, expiresAt: now - 1000, rwSizeBytes: 100 },
+    ],
+    remove: async (container) => { pruneRemoved.push(container); return true },
+    pruneImages: async () => { imgPruned = true; return true },
+    pruneBuildCache: async () => { cachePruned = true; return true },
+    now: () => now,
+  },
+)
+assert.strictEqual(pruneResult.triggered, true)
+assert.strictEqual(pruneResult.tier, 'prune')
+assert.deepStrictEqual(pruneRemoved, ['dsh-sb-stopped', 'dsh-sb-expired'])
+assert.deepStrictEqual(pruneResult.prunedStopped, ['dsh-sb-stopped', 'dsh-sb-expired'])
+assert.strictEqual(imgPruned, true)
+assert.strictEqual(cachePruned, true)
+assert.strictEqual(pruneResult.prunedImages, true)
+assert.strictEqual(pruneResult.prunedBuildCache, true)
+assert.strictEqual(pruneResult.afterUsedPercent, 79.0)
+
+// Tier 2 (90..94.9%): prunes first, then evicts largest/oldest one at a time until < 82% target
+const evictRemoved: string[] = []
+const evictPcts = [92.0, 91.0, 81.5]
+let evictIdx = 0
+const evictResult = await reclaimIfDiskHigh(
+  resolveConfig({ dataDir: join(fixture, 'reclaim-evict') }),
+  undefined,
+  {
+    getDiskUsedPercent: () => evictPcts[Math.min(evictIdx++, evictPcts.length - 1)],
+    list: async () => [
+      { name: 'dsh-sb-small', state: 'running', createdAt: now - 5_000, expiresAt: now + 60_000, rwSizeBytes: 50 },
+      { name: 'dsh-sb-huge', state: 'running', createdAt: now - 1_000, expiresAt: now + 60_000, rwSizeBytes: 50_000 },
+      { name: 'dsh-sb-dead', state: 'exited', createdAt: now - 1_000, expiresAt: now + 60_000, rwSizeBytes: 10 },
+    ],
+    remove: async (container) => { evictRemoved.push(container); return true },
+    pruneImages: async () => true,
+    pruneBuildCache: async () => true,
+    now: () => now,
+  },
+)
+assert.strictEqual(evictResult.triggered, true)
+assert.strictEqual(evictResult.tier, 'evict')
+assert.deepStrictEqual(evictResult.prunedStopped, ['dsh-sb-dead'])
+assert.deepStrictEqual(evictRemoved, ['dsh-sb-dead', 'dsh-sb-huge'], 'spares dsh-sb-small once below target')
+assert.strictEqual(evictResult.afterUsedPercent, 81.5)
+const evictBanner = formatDiskPurgeBanner(evictResult)
+assert.ok(evictBanner.includes('92.0%') && evictBanner.includes('dsh-sb-huge') && evictBanner.includes('81.5%'))
+
+// Tier 2 when Tier 1 prune alone drops below target: spares all live containers
+const sparedRemoved: string[] = []
+const sparedPcts = [91.5, 80.2]
+let sparedIdx = 0
+const sparedResult = await reclaimIfDiskHigh(
+  resolveConfig({ dataDir: join(fixture, 'reclaim-spared') }),
+  undefined,
+  {
+    getDiskUsedPercent: () => sparedPcts[Math.min(sparedIdx++, sparedPcts.length - 1)],
+    list: async () => [
+      { name: 'dsh-sb-live', state: 'running', createdAt: now, expiresAt: now + 60_000, rwSizeBytes: 50_000 },
+    ],
+    remove: async (container) => { sparedRemoved.push(container); return true },
+    pruneImages: async () => true,
+    pruneBuildCache: async () => true,
+    now: () => now,
+  },
+)
+assert.strictEqual(sparedResult.tier, 'evict')
+assert.deepStrictEqual(sparedRemoved, [], 'zero live containers evicted when prune drops below target')
+assert.strictEqual(sparedResult.afterUsedPercent, 80.2)
+
+// Tier 3 (>= 95%): nuclear purge removes all managed containers even when one fails
 const removedNames: string[] = []
-const overPcts = [92.3, 61.5]
+const overPcts = [96.3, 61.5]
 let pctIdx = 0
 const overResult = await nukeIfDiskFull(
   resolveConfig({ dataDir: join(fixture, 'nuke-over') }),
@@ -409,26 +540,66 @@ const overResult = await nukeIfDiskFull(
   {
     getDiskUsedPercent: () => overPcts[Math.min(pctIdx++, overPcts.length - 1)],
     list: async () => [
-      { name: 'dsh-sb-one', createdAt: now, expiresAt: now + 60_000 },
-      { name: 'dsh-sb-two', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-one', state: 'running', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-two', state: 'running', createdAt: now, expiresAt: now + 60_000 },
     ],
     remove: async (container) => {
       if (container === 'dsh-sb-two') throw new Error('busy lock')
       removedNames.push(container)
       return true
     },
+    pruneImages: async () => true,
+    pruneBuildCache: async () => true,
+    now: () => now,
   },
 )
 assert.strictEqual(overResult.triggered, true)
-assert.strictEqual(overResult.usedPercent, 92.3)
+assert.strictEqual(overResult.tier, 'nuke')
+assert.strictEqual(overResult.usedPercent, 96.3)
 assert.strictEqual(overResult.afterUsedPercent, 61.5)
 assert.deepStrictEqual(removedNames, ['dsh-sb-one'])
 assert.deepStrictEqual(overResult.removed, ['dsh-sb-one'])
 assert.strictEqual(overResult.failed.length, 1)
 assert.strictEqual(overResult.failed[0].container, 'dsh-sb-two')
 const banner = formatDiskPurgeBanner(overResult)
-assert.ok(banner.includes('92.3%') && banner.includes('dsh-sb-one') && banner.includes('dsh-sb-two') && banner.includes('61.5%'))
-assert.ok(guideText(30).includes('90%'), 'guide documents the 90% nuclear cleanup')
+assert.ok(banner.includes('96.3%') && banner.includes('dsh-sb-one') && banner.includes('dsh-sb-two') && banner.includes('61.5%'))
+const guide = guideText(30)
+assert.ok(guide.includes('85%') && guide.includes('90%') && guide.includes('95%'), 'guide documents tiered reclaim')
+
+// reclaim must re-read state.json before persisting removals so concurrent creates are not lost
+const raceDir = join(fixture, 'reclaim-race')
+mkdirSync(raceDir, { recursive: true })
+const raceStatePath = join(raceDir, 'state.json')
+const raceNow = Date.now()
+writeFileSync(raceStatePath, JSON.stringify({
+  containers: {
+    'dsh-sb-victim': { createdAt: raceNow, expiresAt: raceNow + 60_000, memoryMb: 512 },
+  },
+}))
+await reclaimIfDiskHigh(
+  resolveConfig({ dataDir: raceDir }),
+  undefined,
+  {
+    getDiskUsedPercent: () => 96.0,
+    list: async () => [{ name: 'dsh-sb-victim', state: 'running', createdAt: raceNow, expiresAt: raceNow + 60_000 }],
+    remove: async () => {
+      // Simulate another tool call creating a container while removal is in flight.
+      writeFileSync(raceStatePath, JSON.stringify({
+        containers: {
+          'dsh-sb-victim': { createdAt: raceNow, expiresAt: raceNow + 60_000, memoryMb: 512 },
+          'dsh-sb-newcomer': { createdAt: raceNow, expiresAt: raceNow + 60_000, memoryMb: 256 },
+        },
+      }))
+      return true
+    },
+    pruneImages: async () => true,
+    pruneBuildCache: async () => true,
+    now: () => raceNow,
+  },
+)
+const raceAfter = JSON.parse(readFileSync(raceStatePath, 'utf8')) as { containers: Record<string, unknown> }
+assert.strictEqual('dsh-sb-victim' in raceAfter.containers, false, 'removed container is deleted from state')
+assert.strictEqual('dsh-sb-newcomer' in raceAfter.containers, true, 'concurrently created container survives reclaim state write')
 
 
 // ── security: resource caps and output bounds (audit run-1) ─────────────────
@@ -511,7 +682,12 @@ assert.strictEqual(built.resolveImage('alpine'), CATALOG.alpine.image)
 assert.strictEqual(built.isPodmanSandboxFailure('podman ps', 'chmod /run/user/1000/libpod: read-only file system'), true)
 assert.strictEqual(typeof built.applyHardenedPreset, 'function')
 assert.strictEqual(typeof built.buildBuildArgs, 'function')
-assert.strictEqual(built.DEFAULT_DISK_NUKE_PERCENT, 90)
+assert.strictEqual(built.DEFAULT_DISK_NUKE_PERCENT, 95)
+assert.strictEqual(built.DEFAULT_DISK_EVICT_PERCENT, 90)
+assert.strictEqual(built.DEFAULT_DISK_PRUNE_PERCENT, 85)
+assert.strictEqual(typeof built.reclaimIfDiskHigh, 'function')
+assert.strictEqual(typeof built.diskReclaimTier, 'function')
+assert.strictEqual(typeof built.sortEvictionCandidates, 'function')
 assert.strictEqual(typeof built.nukeIfDiskFull, 'function')
 assert.strictEqual(typeof built.effectiveExpiresAt, 'function')
 assert.strictEqual(built.diskUsedPercent(100, 10), 90)
