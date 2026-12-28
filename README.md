@@ -64,10 +64,36 @@ Rootless-safe by construction — there is no escape hatch to find:
 - Only containers named `dsh-sb-*` carrying this install's ownership token
   are touched; prefix look-alikes with forged labels are invisible.
 - Provisioning keeps CPU/memory limits (see Config), with no per-container
-  storage quota ceiling and no fixed GiB floor. If container-storage disk usage
-  reaches `diskNukePercent` (default `90%`), the next `podman_*` tool call (and
-  the 60-second sweep) mass-deletes all managed `dsh-sb-*` containers as a
-  nuclear safeguard.
+  storage quota ceiling and no fixed GiB floor. Instead, container-storage disk
+  pressure triggers tiered reclamation on tool calls and the 60-second sweep:
+  - `80%` (`diskWarnPercent`): warn in `podman_host_resources`.
+  - `85%` (`diskPrunePercent`): zero-data-loss prune of stopped/expired managed
+    containers, dangling images (`podman image prune -f`), and build cache
+    (`podman image prune -f --build-cache`).
+  - `90%` (`diskEvictPercent`): run prune first, then evict live managed
+    containers one at a time (largest writable layer from `podman ps -s`,
+    tie-broken by oldest `createdAt`), re-checking `statfs` after each removal
+    and stopping as soon as usage drops below `diskTargetPercent` (`82%`).
+  - `95%` (`diskNukePercent`): nuclear backstop — prune and remove all managed
+    `dsh-sb-*` containers immediately. New creates/builds/pulls are refused with
+    `PODMAN_SB_DISK_CRITICAL` while usage stays `>= diskEvictPercent`.
+
+### Optional filesystem boundary (strongest guarantee)
+
+For hard isolation between Podman and your host OS/DSH files without setting
+per-container quotas, back rootless Podman's `graphroot`
+(`~/.local/share/containers/storage`) with a separate partition or a sparse
+loopback filesystem image:
+
+```sh
+truncate -s 40G ~/podman-storage.img
+mkfs.ext4 -F ~/podman-storage.img
+# mount via /etc/fstab (user-owned) onto ~/.local/share/containers/storage
+```
+
+Containers still see no individual ceiling, and a runaway container physically
+cannot fill `/` or crash DSH. `podman_host_resources` and tiered reclamation
+automatically `statfs` the mounted `graphroot`.
 
 ## Go-to catalog
 
@@ -121,7 +147,11 @@ Patch-row `config:` values (all optional):
 | `maxContainers` | `8` | Max concurrent managed sandboxes |
 | `defaultCpus` | `2` | Per-container CPU limit when the agent sets none |
 | `defaultMemoryMb` | `2048` | Per-container memory limit (MB) when the agent sets none |
-| `diskNukePercent` | `90` | Disk usage percentage that triggers nuclear cleanup of managed containers |
+| `diskWarnPercent` | `80` | Disk usage percentage that emits warnings in `podman_host_resources` |
+| `diskTargetPercent` | `82` | Hysteresis target percentage where Tier 2 eviction stops |
+| `diskPrunePercent` | `85` | Disk usage percentage for Tier 1 prune (stopped/expired + dangling images + build cache) |
+| `diskEvictPercent` | `90` | Disk usage percentage for Tier 2 largest/oldest live container eviction |
+| `diskNukePercent` | `95` | Disk usage percentage for Tier 3 nuclear cleanup of all managed containers |
 
 ## Checks
 

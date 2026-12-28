@@ -12,9 +12,10 @@
  * containers. Default 30 minutes, hard cap 24 hours from creation.
  *
  * Storage: no per-container storage quota ceiling and no fixed GiB floor.
- * If storage usage reaches 90% (configurable via `diskNukePercent`), the next
- * tool call (and periodic sweep) purges all managed containers as a nuclear
- * safety valve.
+ * Tiered reclamation protects the host without unnecessary collateral damage:
+ * warn at 80%, prune stopped/expired containers + dangling images + build
+ * cache at 85%, evict live managed containers largest/oldest first down to
+ * <82% at 90%, and nuclear-purge all managed containers at 95%.
  *
  * Rootless-safe by construction: no `--privileged`, no host docker socket,
  * published ports loopback-only, host mounts under $HOME or the workspace
@@ -67,8 +68,20 @@ export const DEFAULT_TTL_MINUTES = 30
 /** Hard lifetime cap from creation, no matter how often the agent extends. */
 export const MAX_TTL_MINUTES = 24 * 60
 
-/** Default storage usage percentage that triggers nuclear container cleanup. */
-export const DEFAULT_DISK_NUKE_PERCENT = 90
+/** Default storage usage percentage that warns in host snapshots. */
+export const DEFAULT_DISK_WARN_PERCENT = 80
+
+/** Default hysteresis target percentage where Tier 2 eviction stops. */
+export const DEFAULT_DISK_TARGET_PERCENT = 82
+
+/** Default storage usage percentage that triggers Tier 1 zero-data-loss prune. */
+export const DEFAULT_DISK_PRUNE_PERCENT = 85
+
+/** Default storage usage percentage that triggers Tier 2 largest/oldest eviction. */
+export const DEFAULT_DISK_EVICT_PERCENT = 90
+
+/** Default storage usage percentage that triggers Tier 3 nuclear cleanup. */
+export const DEFAULT_DISK_NUKE_PERCENT = 95
 
 /** First host port tried for a desktop container's VNC publish. */
 export const VNC_PORT_BASE = 5901
@@ -146,7 +159,15 @@ export interface Config {
   defaultCpus?: number
   /** Default memory limit (MB) applied when the agent sets none. Default 2048. */
   defaultMemoryMb?: number
-  /** Disk usage percentage (1..100) that triggers nuclear cleanup of managed containers. Default 90. */
+  /** Disk usage percentage (1..100) that emits warnings in host snapshots. Default 80. */
+  diskWarnPercent?: number
+  /** Hysteresis target percentage (1..100) where Tier 2 eviction stops. Default 82. */
+  diskTargetPercent?: number
+  /** Disk usage percentage (1..100) that triggers Tier 1 prune (stopped/expired + dangling images + build cache). Default 85. */
+  diskPrunePercent?: number
+  /** Disk usage percentage (1..100) that triggers Tier 2 largest/oldest container eviction. Default 90. */
+  diskEvictPercent?: number
+  /** Disk usage percentage (1..100) that triggers Tier 3 nuclear cleanup of all managed containers. Default 95. */
   diskNukePercent?: number
 }
 
@@ -159,13 +180,25 @@ export interface Options {
   maxContainers: number
   defaultCpus: number
   defaultMemoryMb: number
+  diskWarnPercent: number
+  diskTargetPercent: number
+  diskPrunePercent: number
+  diskEvictPercent: number
   diskNukePercent: number
 }
 
 /** Project config onto fully-defaulted options. */
 export function resolveConfig(config: Config = {}): Options {
   const ttl = config.defaultTtlMinutes
-  const nukePct = config.diskNukePercent
+  const validPct = (value: number | undefined, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 100
+      ? value
+      : fallback
+  const diskNukePercent = validPct(config.diskNukePercent, DEFAULT_DISK_NUKE_PERCENT)
+  const diskEvictPercent = Math.min(diskNukePercent, validPct(config.diskEvictPercent, DEFAULT_DISK_EVICT_PERCENT))
+  const diskPrunePercent = Math.min(diskEvictPercent, validPct(config.diskPrunePercent, DEFAULT_DISK_PRUNE_PERCENT))
+  const diskTargetPercent = Math.min(diskEvictPercent, validPct(config.diskTargetPercent, DEFAULT_DISK_TARGET_PERCENT))
+  const diskWarnPercent = Math.min(diskPrunePercent, validPct(config.diskWarnPercent, DEFAULT_DISK_WARN_PERCENT))
   return {
     containerCLI: config.containerCLI ?? 'podman',
     defaultTtlMinutes: typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0
@@ -176,9 +209,11 @@ export function resolveConfig(config: Config = {}): Options {
     maxContainers: Math.max(1, Math.floor(config.maxContainers ?? 8)),
     defaultCpus: Math.max(1, config.defaultCpus ?? 2),
     defaultMemoryMb: Math.max(256, Math.floor(config.defaultMemoryMb ?? 2048)),
-    diskNukePercent: typeof nukePct === 'number' && Number.isFinite(nukePct) && nukePct > 0 && nukePct <= 100
-      ? nukePct
-      : DEFAULT_DISK_NUKE_PERCENT,
+    diskWarnPercent,
+    diskTargetPercent,
+    diskPrunePercent,
+    diskEvictPercent,
+    diskNukePercent,
   }
 }
 
@@ -352,6 +387,58 @@ export function diskUsedPercent(totalBytes: number, freeBytes: number): number {
   return Math.min(100, Math.round((used / totalBytes) * 1000) / 10)
 }
 
+/** Reclamation tier triggered by container-storage disk usage. */
+export type DiskReclaimTier = 'none' | 'prune' | 'evict' | 'nuke'
+
+/** Classify disk usage percentage into a tiered reclamation action. */
+export function diskReclaimTier(
+  usedPercent: number,
+  thresholds: Pick<Options, 'diskPrunePercent' | 'diskEvictPercent' | 'diskNukePercent'>,
+): DiskReclaimTier {
+  if (!Number.isFinite(usedPercent)) return 'none'
+  if (usedPercent >= thresholds.diskNukePercent) return 'nuke'
+  if (usedPercent >= thresholds.diskEvictPercent) return 'evict'
+  if (usedPercent >= thresholds.diskPrunePercent) return 'prune'
+  return 'none'
+}
+
+/** Parse writable layer size in bytes from a `podman ps -s --format json` row. */
+export function parseRwSizeBytes(row: Record<string, unknown>): number {
+  const size = row.Size
+  if (typeof size === 'object' && size !== null) {
+    const rw = (size as { rwSize?: unknown }).rwSize
+    if (typeof rw === 'number' && Number.isFinite(rw) && rw >= 0) return rw
+  }
+  const scalar = row.SizeRw
+  if (typeof scalar === 'number' && Number.isFinite(scalar) && scalar >= 0) return scalar
+  return 0
+}
+
+/** Minimal managed container record used by tiered disk reclamation. */
+export interface ReclaimCandidate {
+  name: string
+  state: string
+  createdAt: number
+  expiresAt: number
+  rwSizeBytes?: number
+}
+
+/**
+ * Sort eviction candidates: largest writable layer first, then oldest
+ * creation time, then name for deterministic tie-breaking.
+ */
+export function sortEvictionCandidates<T extends ReclaimCandidate>(rows: readonly T[]): T[] {
+  return [...rows].sort((a, b) => {
+    const sizeA = typeof a.rwSizeBytes === 'number' && Number.isFinite(a.rwSizeBytes) ? a.rwSizeBytes : 0
+    const sizeB = typeof b.rwSizeBytes === 'number' && Number.isFinite(b.rwSizeBytes) ? b.rwSizeBytes : 0
+    if (sizeA !== sizeB) return sizeB - sizeA
+    const ageA = a.createdAt > 0 ? a.createdAt : Number.MAX_SAFE_INTEGER
+    const ageB = b.createdAt > 0 ? b.createdAt : Number.MAX_SAFE_INTEGER
+    if (ageA !== ageB) return ageA - ageB
+    return a.name.localeCompare(b.name)
+  })
+}
+
 /** True when disk usage percentage meets or exceeds the nuclear cleanup threshold. */
 export function shouldNukeDisk(
   usedPercent: number,
@@ -361,32 +448,50 @@ export function shouldNukeDisk(
     && thresholdPercent > 0 && usedPercent >= thresholdPercent
 }
 
-/** Outcome of a nuclear disk-pressure check. */
+/** Outcome of a tiered disk-pressure check/reclamation pass. */
 export interface DiskPurgeResult {
   readonly [key: string]: JsonValue
   triggered: boolean
+  tier: DiskReclaimTier
   usedPercent: number
   afterUsedPercent: number
   thresholdPercent: number
+  prunedStopped: string[]
+  prunedImages: boolean
+  prunedBuildCache: boolean
   removed: string[]
   failed: Array<{ container: string; error: string }>
   text: string
 }
 
-/** Format a human-readable banner describing a nuclear disk purge. */
+/** Format a human-readable banner describing a tiered disk reclamation pass. */
 export function formatDiskPurgeBanner(purge: DiskPurgeResult): string {
+  const label = purge.tier === 'nuke'
+    ? 'CRITICAL DISK PRESSURE'
+    : purge.tier === 'evict'
+      ? 'HIGH DISK PRESSURE'
+      : 'DISK PRESSURE'
   const parts = [
-    `CRITICAL DISK PRESSURE: storage usage hit ${purge.usedPercent.toFixed(1)}% (>= ${purge.thresholdPercent}% threshold).`,
+    `${label}: storage usage hit ${purge.usedPercent.toFixed(1)}% (>= ${purge.thresholdPercent}% ${purge.tier} threshold).`,
   ]
-  if (purge.removed.length > 0) {
-    parts.push(`Nuclear cleanup removed ${purge.removed.length} managed container(s): ${purge.removed.join(', ')}.`)
-  } else {
+  const pruneNotes: string[] = []
+  if (purge.prunedStopped.length > 0) pruneNotes.push(`${purge.prunedStopped.length} stopped/expired (${purge.prunedStopped.join(', ')})`)
+  if (purge.prunedImages) pruneNotes.push('dangling images')
+  if (purge.prunedBuildCache) pruneNotes.push('build cache')
+  if (pruneNotes.length > 0) {
+    parts.push(`Pruned: ${pruneNotes.join(', ')}.`)
+  }
+  const evicted = purge.removed.filter((name) => !purge.prunedStopped.includes(name))
+  if (evicted.length > 0) {
+    const verb = purge.tier === 'nuke' ? 'Nuclear cleanup removed' : 'Evicted'
+    parts.push(`${verb} ${evicted.length} live managed container(s): ${evicted.join(', ')}.`)
+  } else if (purge.tier === 'nuke' && purge.removed.length === 0) {
     parts.push('No managed containers remained to remove.')
   }
   if (purge.failed.length > 0) {
     parts.push(`Failed to remove: ${purge.failed.map((f) => `${f.container} (${f.error})`).join('; ')}.`)
   }
-  parts.push(`Disk usage after purge: ${purge.afterUsedPercent.toFixed(1)}%.`)
+  parts.push(`Disk usage after ${purge.tier}: ${purge.afterUsedPercent.toFixed(1)}%.`)
   return parts.join(' ')
 }
 
@@ -962,8 +1067,13 @@ export function loadRecipe(id: string): string | undefined {
 /** Guide index text: rules, catalog table, recipe list. */
 export function guideText(
   defaultTtlMinutes: number,
-  diskNukePercent: number = DEFAULT_DISK_NUKE_PERCENT,
+  thresholds?: Partial<Pick<Options, 'diskWarnPercent' | 'diskTargetPercent' | 'diskPrunePercent' | 'diskEvictPercent' | 'diskNukePercent'>>,
 ): string {
+  const warn = thresholds?.diskWarnPercent ?? DEFAULT_DISK_WARN_PERCENT
+  const target = thresholds?.diskTargetPercent ?? DEFAULT_DISK_TARGET_PERCENT
+  const prune = thresholds?.diskPrunePercent ?? DEFAULT_DISK_PRUNE_PERCENT
+  const evict = thresholds?.diskEvictPercent ?? DEFAULT_DISK_EVICT_PERCENT
+  const nuke = thresholds?.diskNukePercent ?? DEFAULT_DISK_NUKE_PERCENT
   const catalogRows = Object.entries(CATALOG)
     .map(([alias, entry]) => `- ${alias} → ${entry.image} — ${entry.tagline}${entry.desktop ? ' [desktop base]' : ''}`)
     .join('\n')
@@ -971,8 +1081,10 @@ export function guideText(
   return [
     'Podman sandboxes. Rootless, throwaway, any distro. Default TTL '
       + `${defaultTtlMinutes}m, hard cap 24h from creation (extend with podman_extend).`,
-    'No per-container storage quota ceiling. If container storage disk usage hits '
-      + `${diskNukePercent}%, the next tool call (and periodic sweep) mass-deletes all managed containers.`,
+    'No per-container storage quota ceiling. Tiered disk reclaim: '
+      + `${warn}% warn, ${prune}% prune (stopped/expired + dangling images + build cache), `
+      + `${evict}% evict largest/oldest live containers down to <${target}%, `
+      + `${nuke}% nuclear wipe of all managed containers.`,
     'Stay in workspace-write — podman_* tools run outside the bash sandbox, no danger-full-access needed.',
     'One-shot command: podman_run (pass hardened: true for --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --userns=keep-id).',
     'Custom images: podman_build. Check podman_host_resources before big builds. Persistent container: podman_create + podman_exec.',
@@ -1087,6 +1199,7 @@ interface ManagedRow {
   labels: Record<string, string>
   createdAt: number
   expiresAt: number
+  rwSizeBytes: number
   desktop: boolean
   vncPort: number | undefined
   novncPort: number | undefined
@@ -1097,12 +1210,11 @@ interface ManagedRow {
  * and the ownership token must all hold (audit run-1). Foreign look-alikes are
  * invisible to sweep/extend/remove on purpose.
  */
-async function listManaged(options: Options, signal?: AbortSignal): Promise<ManagedRow[]> {
-  const { stdout } = await podman(
-    options,
-    ['ps', '-a', '--filter', `label=${LABEL.managed}=1`, '--format', 'json'],
-    signal,
-  )
+async function listManaged(options: Options, signal?: AbortSignal, includeSize = false): Promise<ManagedRow[]> {
+  const argv = ['ps', '-a']
+  if (includeSize) argv.push('-s')
+  argv.push('--filter', `label=${LABEL.managed}=1`, '--format', 'json')
+  const { stdout } = await podman(options, argv, signal)
   let rows: Array<Record<string, unknown>> = []
   try {
     rows = JSON.parse(stdout) as Array<Record<string, unknown>>
@@ -1130,6 +1242,7 @@ async function listManaged(options: Options, signal?: AbortSignal): Promise<Mana
         labels,
         createdAt: labelNumber(labels[LABEL.createdAt]),
         expiresAt: labelNumber(labels[LABEL.expiresAt]),
+        rwSizeBytes: includeSize ? parseRwSizeBytes(row) : 0,
         desktop: labels[LABEL.desktop] === '1',
         vncPort: labelNumber(labels[LABEL.vncPort]) !== 0 ? labelNumber(labels[LABEL.vncPort]) : undefined,
         novncPort: labelNumber(labels[LABEL.novncPort]) !== 0 ? labelNumber(labels[LABEL.novncPort]) : undefined,
@@ -1232,22 +1345,55 @@ async function armTimer(container: string, expiresAt: number, options: Options):
   }
 }
 
-/** Internal seam for testing nuclear disk cleanup without a live daemon or full disk. */
-export interface DiskNukeDeps {
+/** Internal seam for testing tiered disk reclamation without a live daemon or full disk. */
+export interface DiskReclaimDeps {
   getDiskUsedPercent?: () => number
-  list?: (options: Options, signal?: AbortSignal) => Promise<Array<{ name: string; createdAt: number; expiresAt: number }>>
+  list?: (options: Options, signal?: AbortSignal) => Promise<ReclaimCandidate[]>
   remove?: (container: string, options: Options, signal?: AbortSignal) => Promise<boolean>
+  pruneImages?: (options: Options, signal?: AbortSignal) => Promise<boolean>
+  pruneBuildCache?: (options: Options, signal?: AbortSignal) => Promise<boolean>
+  now?: () => number
 }
 
+/** Backwards-compatible alias for {@link DiskReclaimDeps}. */
+export type DiskNukeDeps = DiskReclaimDeps
+
+/** Live single-flight reclaim promises keyed by dataDir so parallel tool calls never double-evict. */
+const reclaimInFlight = new Map<string, Promise<DiskPurgeResult>>()
+
 /**
- * Check container-storage disk usage and, if at or above `options.diskNukePercent`
- * (default 90%), mass-delete all managed containers as a nuclear safeguard.
- * Below threshold this performs only a statfs call and never invokes `podman`.
+ * Tiered container-storage reclamation:
+ * - Below `diskPrunePercent` (85%): single statfs check, zero podman calls.
+ * - Tier 1 (`prune`, 85..89.9%): remove stopped/expired managed containers +
+ *   `podman image prune -f` (dangling only, never `-a`) +
+ *   `podman image prune -f --build-cache`.
+ * - Tier 2 (`evict`, 90..94.9%): Tier 1 first, then evict live managed
+ *   containers one at a time (largest rwSize, then oldest createdAt),
+ *   re-checking disk usage after each removal and stopping once below
+ *   `diskTargetPercent` (82%).
+ * - Tier 3 (`nuke`, >= 95%): Tier 1 + remove all managed containers.
  */
-export async function nukeIfDiskFull(
+export async function reclaimIfDiskHigh(
   options: Options,
   signal?: AbortSignal,
-  deps?: DiskNukeDeps,
+  deps?: DiskReclaimDeps,
+): Promise<DiskPurgeResult> {
+  if (deps === undefined) {
+    const existing = reclaimInFlight.get(options.dataDir)
+    if (existing !== undefined) return await existing
+    const promise = runReclaimIfDiskHigh(options, signal).finally(() => {
+      if (reclaimInFlight.get(options.dataDir) === promise) reclaimInFlight.delete(options.dataDir)
+    })
+    reclaimInFlight.set(options.dataDir, promise)
+    return await promise
+  }
+  return await runReclaimIfDiskHigh(options, signal, deps)
+}
+
+async function runReclaimIfDiskHigh(
+  options: Options,
+  signal?: AbortSignal,
+  deps?: DiskReclaimDeps,
 ): Promise<DiskPurgeResult> {
   const readPct = deps?.getDiskUsedPercent ?? (() => {
     const storageRoot = join(homedir(), '.local/share/containers/storage')
@@ -1255,12 +1401,23 @@ export async function nukeIfDiskFull(
     const stats = statfsSync(diskPath)
     return diskUsedPercent(Number(stats.blocks) * Number(stats.bsize), Number(stats.bavail) * Number(stats.bsize))
   })
-  const thresholdPercent = options.diskNukePercent
   const usedPercent = readPct()
-  if (!shouldNukeDisk(usedPercent, thresholdPercent)) {
-    return { triggered: false, usedPercent, afterUsedPercent: usedPercent, thresholdPercent, removed: [], failed: [], text: '' }
+  const tier = diskReclaimTier(usedPercent, options)
+  if (tier === 'none') {
+    return {
+      triggered: false, tier, usedPercent, afterUsedPercent: usedPercent,
+      thresholdPercent: options.diskPrunePercent,
+      prunedStopped: [], prunedImages: false, prunedBuildCache: false,
+      removed: [], failed: [], text: '',
+    }
   }
-  const listFn = deps?.list ?? ((opts, sig) => listManaged(opts, sig))
+  const thresholdPercent = tier === 'nuke'
+    ? options.diskNukePercent
+    : tier === 'evict'
+      ? options.diskEvictPercent
+      : options.diskPrunePercent
+  const nowMs = deps?.now?.() ?? Date.now()
+  const listFn = deps?.list ?? ((opts, sig) => listManaged(opts, sig, true))
   const removeFn = deps?.remove ?? (async (container: string, opts: Options, sig?: AbortSignal) => {
     await cancelTimer(container)
     try {
@@ -1271,43 +1428,119 @@ export async function nukeIfDiskFull(
       return true
     }
   })
-  const rows = await listFn(options, signal)
-  const state = readState(options)
-  let dirty = false
+  const pruneImagesFn = deps?.pruneImages ?? (async (opts: Options, sig?: AbortSignal) => {
+    try {
+      await podman(opts, ['image', 'prune', '-f'], sig, 120_000)
+      return true
+    } catch (error: unknown) {
+      console.warn(`[podman-sb] image prune failed: ${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
+  })
+  const pruneBuildCacheFn = deps?.pruneBuildCache ?? (async (opts: Options, sig?: AbortSignal) => {
+    try {
+      await podman(opts, ['image', 'prune', '-f', '--build-cache'], sig, 120_000)
+      return true
+    } catch (error: unknown) {
+      console.warn(`[podman-sb] build cache prune skipped: ${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
+  })
+
+  let rows: ReclaimCandidate[] = []
+  try {
+    rows = await listFn(options, signal)
+  } catch (error: unknown) {
+    console.warn(`[podman-sb] reclaim list failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const initialState = readState(options)
+  const prunedStopped: string[] = []
   const removed: string[] = []
   const failed: Array<{ container: string; error: string }> = []
-  for (const row of rows) {
+
+  const tryRemove = async (row: ReclaimCandidate, isStoppedOrExpired: boolean): Promise<void> => {
     try {
       await removeFn(row.name, options, signal)
       removed.push(row.name)
-      if (row.name in state.containers) {
-        delete state.containers[row.name]
-        dirty = true
-      }
+      if (isStoppedOrExpired) prunedStopped.push(row.name)
     } catch (error: unknown) {
       failed.push({ container: row.name, error: error instanceof Error ? error.message : String(error) })
     }
   }
-  if (dirty) writeState(options, state)
-  const afterUsedPercent = readPct()
-  const result: DiskPurgeResult = { triggered: true, usedPercent, afterUsedPercent, thresholdPercent, removed, failed, text: '' }
+
+  const stoppedOrExpired: ReclaimCandidate[] = []
+  const live: ReclaimCandidate[] = []
+  for (const row of rows) {
+    const ledger = initialState.containers[row.name]
+    const expiresAt = effectiveExpiresAt(ledger?.createdAt, ledger?.expiresAt, row.createdAt, row.expiresAt)
+    const expired = expiresAt > 0 && nowMs >= expiresAt
+    if (row.state !== 'running' || expired) stoppedOrExpired.push(row)
+    else live.push(row)
+  }
+
+  // Tier 1: zero-data-loss reclaim (stopped/expired containers + dangling images + build cache).
+  for (const row of stoppedOrExpired) await tryRemove(row, true)
+  const prunedImages = await pruneImagesFn(options, signal)
+  const prunedBuildCache = await pruneBuildCacheFn(options, signal)
+  let currentPct = readPct()
+
+  // Tier 2: evict live containers largest/oldest first until usage < diskTargetPercent.
+  if (tier === 'evict' && currentPct >= options.diskTargetPercent) {
+    for (const row of sortEvictionCandidates(live)) {
+      if (currentPct < options.diskTargetPercent) break
+      await tryRemove(row, false)
+      currentPct = readPct()
+    }
+  }
+
+  // Tier 3: nuclear backstop removes every remaining managed container immediately.
+  if (tier === 'nuke') {
+    for (const row of live) await tryRemove(row, false)
+    currentPct = readPct()
+  }
+
+  // Re-read ledger right before writing so concurrent container creates are preserved.
+  if (removed.length > 0) {
+    const latestState = readState(options)
+    let dirty = false
+    for (const name of removed) {
+      if (name in latestState.containers) {
+        delete latestState.containers[name]
+        dirty = true
+      }
+    }
+    if (dirty) writeState(options, latestState)
+  }
+  const result: DiskPurgeResult = {
+    triggered: true, tier, usedPercent, afterUsedPercent: currentPct, thresholdPercent,
+    prunedStopped, prunedImages, prunedBuildCache, removed, failed, text: '',
+  }
   result.text = formatDiskPurgeBanner(result)
   console.warn(`[podman-sb] ${result.text}`)
   return result
 }
 
-async function guardDiskForWrite(options: Options, signal?: AbortSignal): Promise<DiskPurgeResult> {
-  const purge = await nukeIfDiskFull(options, signal)
-  if (purge.triggered && shouldNukeDisk(purge.afterUsedPercent, options.diskNukePercent)) {
-    throw new PodmanSbError(purge.text || formatDiskPurgeBanner(purge), 'PODMAN_SB_DISK_CRITICAL')
-  }
-  return purge
+/** Backwards-compatible alias for {@link reclaimIfDiskHigh}. */
+export async function nukeIfDiskFull(
+  options: Options,
+  signal?: AbortSignal,
+  deps?: DiskReclaimDeps,
+): Promise<DiskPurgeResult> {
+  return await reclaimIfDiskHigh(options, signal, deps)
 }
 
-async function guardDiskForTarget(options: Options, signal?: AbortSignal): Promise<void> {
-  const purge = await nukeIfDiskFull(options, signal)
-  if (purge.triggered) {
-    throw new PodmanSbError(purge.text || formatDiskPurgeBanner(purge), 'PODMAN_SB_DISK_CRITICAL')
+async function guardDiskForWrite(options: Options, signal?: AbortSignal): Promise<DiskPurgeResult> {
+  const reclaim = await reclaimIfDiskHigh(options, signal)
+  if (reclaim.triggered && reclaim.afterUsedPercent >= options.diskEvictPercent) {
+    throw new PodmanSbError(reclaim.text || formatDiskPurgeBanner(reclaim), 'PODMAN_SB_DISK_CRITICAL')
+  }
+  return reclaim
+}
+
+async function guardDiskForTarget(options: Options, container: string, signal?: AbortSignal): Promise<void> {
+  const reclaim = await reclaimIfDiskHigh(options, signal)
+  if (reclaim.triggered && (reclaim.tier === 'nuke' || reclaim.removed.includes(container))) {
+    throw new PodmanSbError(reclaim.text || formatDiskPurgeBanner(reclaim), 'PODMAN_SB_DISK_CRITICAL')
   }
 }
 
@@ -1372,8 +1605,8 @@ async function sweepOnce(options: Options, signal?: AbortSignal, checkDisk = tru
   }
   if (dirty) writeState(options, state)
   if (checkDisk) {
-    await nukeIfDiskFull(options, signal).catch((error: unknown) => {
-      console.warn(`[podman-sb] disk purge failed: ${error instanceof Error ? error.message : String(error)}`)
+    await reclaimIfDiskHigh(options, signal).catch((error: unknown) => {
+      console.warn(`[podman-sb] disk reclaim failed: ${error instanceof Error ? error.message : String(error)}`)
     })
   }
 }
@@ -1653,7 +1886,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       + '--userns=keep-id sandboxes, mount_workspace: true to mount the session workspace at /workspace), '
       + 'podman_build to build Containerfiles, and podman_create + podman_exec for persistent containers. '
       + `Default lifetime ${options.defaultTtlMinutes} minutes, hard max 24h from creation. `
-      + `No per-container storage quota; at >= ${options.diskNukePercent}% disk usage, managed containers are mass-deleted automatically. Read `
+      + 'No per-container storage quota; tiered disk reclaim runs automatically '
+      + `(${options.diskWarnPercent}% warn, ${options.diskPrunePercent}% prune, ${options.diskEvictPercent}% evict to <${options.diskTargetPercent}%, ${options.diskNukePercent}% nuke). Read `
       + 'podman_host_resources before provisioning anything heavy. Call '
       + 'podman_guide for the image catalog and premade recipes (KDE Plasma desktop '
       + 'for dsh-cu, Node LTS + pnpm, flatpak/flathub, and more).',
@@ -1671,7 +1905,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     isConcurrencySafe: () => true,
     async execute(): Promise<JsonValue> {
-      const purge = await nukeIfDiskFull(options)
+      const purge = await reclaimIfDiskHigh(options)
       const snapshot = hostSnapshot()
       let running = 0
       try {
@@ -1681,8 +1915,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       const warnings: string[] = []
       if (purge.triggered) {
         warnings.push(purge.text)
-      } else if (snapshot.diskUsedPercent >= Math.max(0, options.diskNukePercent - 10)) {
-        warnings.push(`disk usage ${snapshot.diskUsedPercent.toFixed(1)}% approaching ${options.diskNukePercent}% nuclear cleanup threshold`)
+      } else if (snapshot.diskUsedPercent >= options.diskWarnPercent) {
+        warnings.push(
+          `disk usage ${snapshot.diskUsedPercent.toFixed(1)}% (>= ${options.diskWarnPercent}% warn; `
+          + `auto-prune at ${options.diskPrunePercent}%, evict at ${options.diskEvictPercent}%, nuke at ${options.diskNukePercent}%)`,
+        )
       }
       if (snapshot.mem.memAvailableBytes < 1024 ** 3) {
         warnings.push('under 1 GiB memory available: skip desktop containers, keep builds small')
@@ -1802,7 +2039,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   register(defineTool({
     name: 'podman_build',
     description: 'Build a rootless container image from a Containerfile/Dockerfile inside the session '
-      + `workspace or $HOME without needing danger-full-access. Triggers nuclear cleanup of managed containers if disk usage reaches ${options.diskNukePercent}%.`,
+      + `workspace or $HOME without needing danger-full-access. Triggers tiered disk reclaim (${options.diskPrunePercent}% prune, ${options.diskEvictPercent}% evict, ${options.diskNukePercent}% nuke) when storage is tight.`,
     parameters: {
       tag: { type: 'string', required: true, description: 'Target image tag, e.g. localhost/retro-audit or my-tool:dev.' },
       context: { type: 'string', required: true, description: 'Build context directory under the session workspace or $HOME.' },
@@ -1871,8 +2108,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, command: string, workdir?: string, timeout_seconds?: number }
-      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
+      await guardDiskForTarget(options, container, exec.signal)
       return await execInContainer(options, container, spec.command, spec.workdir, spec.timeout_seconds, exec.signal)
     },
   }))
@@ -1894,8 +2131,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, session: string, keys: string, enter?: boolean, wait_seconds?: number, lines?: number }
-      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
+      await guardDiskForTarget(options, container, exec.signal)
       const session = validateSession(spec.session)
       const created = !(await tmux(options, container, ['has-session', '-t', session], exec.signal))
       if (created) {
@@ -1924,8 +2161,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, session: string, lines?: number }
-      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
+      await guardDiskForTarget(options, container, exec.signal)
       const session = validateSession(spec.session)
       const pane = await capturePane(options, container, session, spec.lines ?? 40, exec.signal)
       return { container, session, pane, text: pane }
@@ -1942,8 +2179,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string }
-      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
+      await guardDiskForTarget(options, container, exec.signal)
       const { stdout } = await podman(
         options, ['exec', container, 'tmux', 'ls', '--format', '#{session_name}'], exec.signal, 30_000,
       )
@@ -1963,8 +2200,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, session?: string }
-      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
+      await guardDiskForTarget(options, container, exec.signal)
       const argv = spec.session !== undefined
         ? ['kill-session', '-t', validateSession(spec.session)]
         : ['kill-server']
@@ -1987,8 +2224,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, src: string, dst: string, to_container: boolean }
-      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
+      await guardDiskForTarget(options, container, exec.signal)
       const cwd = await getCwd(exec)
       let argv: string[]
       if (spec.to_container) {
@@ -2025,7 +2262,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(_args, exec): Promise<JsonValue> {
       await sweepOnce(options, exec.signal, false)
-      const diskPurge = await nukeIfDiskFull(options, exec.signal)
+      const diskPurge = await reclaimIfDiskHigh(options, exec.signal)
       const rows = await listManaged(options, exec.signal)
       const state = readState(options)
       const now = Date.now()
@@ -2065,8 +2302,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string }
-      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
+      await guardDiskForTarget(options, container, exec.signal)
       await podman(options, ['stop', '-t', '10', container], exec.signal, 60_000)
       return { container, text: `stopped ${container} (TTL still ticking)` }
     },
@@ -2083,8 +2320,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string }
       const container = normalizeContainer(spec.container)
-      const diskPurge = await nukeIfDiskFull(options, exec.signal)
-      if (diskPurge.triggered) {
+      const diskPurge = await reclaimIfDiskHigh(options, exec.signal)
+      if (diskPurge.triggered && (diskPurge.tier === 'nuke' || diskPurge.removed.includes(container))) {
         return { container, diskPurge, text: diskPurge.text || formatDiskPurgeBanner(diskPurge) }
       }
       const owned = (await listManaged(options, exec.signal)).some((row) => row.name === container)
@@ -2107,8 +2344,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, ttl_minutes: number }
       await sweepOnce(options, exec.signal, false)
-      await guardDiskForTarget(options, exec.signal)
       const container = normalizeContainer(spec.container)
+      await guardDiskForTarget(options, container, exec.signal)
       const rows = await listManaged(options, exec.signal)
       const row = rows.find((candidate) => candidate.name === container)
       if (row === undefined) throw new PodmanSbError(`container "${container}" is not a managed sandbox`)
@@ -2138,7 +2375,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     isConcurrencySafe: () => true,
     output: jsonTextOutput(),
     async execute(_args, exec): Promise<JsonValue> {
-      const diskPurge = await nukeIfDiskFull(options, exec.signal)
+      const diskPurge = await reclaimIfDiskHigh(options, exec.signal)
       const { stdout } = await podman(options, ['images', '--format', 'json'], exec.signal, 60_000)
       let images: Array<{ RepoTags?: string[], Size?: number }> = []
       try {
@@ -2187,7 +2424,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
         return { recipe: spec.recipe, text: content }
       }
-      return { text: guideText(options.defaultTtlMinutes, options.diskNukePercent) }
+      return { text: guideText(options.defaultTtlMinutes, options) }
     },
   }))
 
