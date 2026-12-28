@@ -359,6 +359,162 @@ export function clampResources(
   return { cpus, memoryMb }
 }
 
+/** Clamp optional `--memory-swap` ceiling (MB): at least `memoryMb`, at most 4x memory (capped at 16 GiB). */
+export function clampMemorySwapMb(requested: number | undefined, memoryMb: number): number | undefined {
+  if (typeof requested !== 'number' || !Number.isFinite(requested) || requested <= 0) return undefined
+  const ceiling = Math.max(memoryMb, Math.min(16_384, memoryMb * 4))
+  return Math.min(Math.max(memoryMb, Math.floor(requested)), ceiling)
+}
+
+/** Clamp optional `--pids-limit` to a rootless-safe range. */
+export function clampPidsLimit(requested: number | undefined): number | undefined {
+  if (typeof requested !== 'number' || !Number.isFinite(requested) || requested <= 0) return undefined
+  return Math.min(4096, Math.max(16, Math.floor(requested)))
+}
+
+/** Default tmpfs mounts for `hardened: true` containers (needed with `--read-only`). */
+export const HARDENED_TMPFS = [
+  '/tmp:size=1g,mode=1777,nosuid,nodev',
+  '/run:size=128m,mode=1777,nosuid,nodev',
+] as const
+
+/** Default `--pids-limit` for `hardened: true` containers. */
+export const HARDENED_PIDS_LIMIT = 1024
+
+/** Validated isolation options shared by `podman_create` and `podman_run`. */
+export interface IsolationOptions {
+  network?: 'default' | 'none'
+  readOnly?: boolean
+  capDropAll?: boolean
+  noNewPrivileges?: boolean
+  userns?: 'keep-id'
+  pidsLimit?: number
+  memorySwapMb?: number
+  tmpfs?: string[]
+  workdir?: string
+}
+
+/**
+ * Apply the hardened offline isolation preset (for untrusted binaries, audits,
+ * and sandboxed builds) while keeping any explicit caller overrides.
+ */
+export function applyHardenedPreset(opts: IsolationOptions, hardened: boolean): IsolationOptions {
+  if (!hardened) return opts
+  return {
+    ...opts,
+    network: opts.network ?? 'none',
+    readOnly: opts.readOnly ?? true,
+    capDropAll: opts.capDropAll ?? true,
+    noNewPrivileges: opts.noNewPrivileges ?? true,
+    userns: opts.userns ?? 'keep-id',
+    pidsLimit: opts.pidsLimit ?? HARDENED_PIDS_LIMIT,
+    tmpfs: opts.tmpfs ?? [...HARDENED_TMPFS],
+  }
+}
+
+/** Validate a `--tmpfs` spec: safe absolute container path + optional safe options only. */
+const SAFE_TMPFS_OPT = /^(?:size=\d+[kKmMgG]?|mode=[0-7]{3,4}|noexec|nosuid|nodev|ro|rw)$/u
+export function validateTmpfs(spec: string): string {
+  const trimmed = spec.trim()
+  const colon = trimmed.indexOf(':')
+  const path = colon === -1 ? trimmed : trimmed.slice(0, colon)
+  if (!/^\/[A-Za-z0-9._/-]+$/u.test(path) || path.split('/').includes('..')) {
+    throw new PodmanSbError(`tmpfs path "${spec}" must be a plain absolute container path`)
+  }
+  if (colon === -1) return path
+  const rawOpts = trimmed.slice(colon + 1)
+  const opts = rawOpts.split(',').map((opt) => opt.trim()).filter((opt) => opt.length > 0)
+  if (opts.length === 0) throw new PodmanSbError(`tmpfs "${spec}" has empty options`)
+  for (const opt of opts) {
+    if (!SAFE_TMPFS_OPT.test(opt)) {
+      throw new PodmanSbError(`tmpfs option "${opt}" is not allowed (size, mode, noexec, nosuid, nodev, ro, rw only)`)
+    }
+  }
+  return `${path}:${opts.join(',')}`
+}
+
+/** Validate a container-side working directory (`-w`). */
+export function validateWorkdir(workdir: string | undefined): string | undefined {
+  if (workdir === undefined) return undefined
+  const trimmed = workdir.trim()
+  if (trimmed.length === 0) return undefined
+  if (!/^\/[A-Za-z0-9._/-]*$/u.test(trimmed) || trimmed.split('/').includes('..')) {
+    throw new PodmanSbError(`workdir "${workdir}" must be a plain absolute path inside the container`)
+  }
+  return trimmed
+}
+
+/** Validate a network mode: only `default` or `none` (never `host` or `container:*`). */
+export function validateNetwork(network: string | undefined): 'default' | 'none' | undefined {
+  if (network === undefined) return undefined
+  const trimmed = network.trim()
+  if (trimmed === 'default' || trimmed === 'none') return trimmed
+  throw new PodmanSbError(`network "${network}" must be "default" or "none" (rootless-safe)`)
+}
+
+/** Validate a userns mode: only `keep-id` (never `host`). */
+export function validateUserns(userns: string | undefined): 'keep-id' | undefined {
+  if (userns === undefined) return undefined
+  const trimmed = userns.trim()
+  if (trimmed === 'keep-id') return trimmed
+  throw new PodmanSbError(`userns "${userns}" must be "keep-id" when specified (rootless-safe)`)
+}
+
+/** Hint appended when sandboxed `bash` fails trying to invoke `podman` directly. */
+export const SANDBOX_HINT = 'Hint: Sandboxed bash cannot run podman directly under workspace-write mode. '
+  + 'Stay in workspace-write (no danger-full-access needed) and use the podman_* tools instead: '
+  + 'podman_run for one-shot commands (supports hardened: true and mount_workspace: true), '
+  + 'podman_build to build Containerfiles, podman_create + podman_exec for persistent containers, '
+  + 'and podman_images to list images.'
+
+const PODMAN_CMD_RE = /\bpodman\b/u
+const PODMAN_SANDBOX_ERR_RE = /libpod|containers\/storage|read-only file system|permission denied|operation not permitted|newuidmap|newgidmap|cannot clone|sandbox: file access denied/iu
+
+/**
+ * True when a failed `bash` command invoked `podman` and failed with a
+ * sandbox/filesystem confinement error rather than an ordinary container error.
+ */
+export function isPodmanSandboxFailure(command: string | undefined, errorText: string): boolean {
+  if (typeof command !== 'string' || !PODMAN_CMD_RE.test(command)) return false
+  return PODMAN_SANDBOX_ERR_RE.test(errorText)
+}
+
+/** Minimal shape of DSH's optional `workingDirectory` service. */
+interface WorkingDirectoryLike {
+  ensure?(agent: unknown, signal?: AbortSignal): Promise<string>
+  get?(session: unknown): string
+}
+
+/**
+ * Resolve the calling agent session's workspace root so `mount_workspace`,
+ * relative mounts, `podman_cp`, and `podman_build` follow the session's
+ * checkout instead of the DSH server's startup `process.cwd()`.
+ */
+export async function resolveSessionCwd(
+  ctx: unknown,
+  exec: { agent?: { session?: unknown }; signal?: AbortSignal } | undefined,
+  fallbackCwd: string,
+): Promise<string> {
+  const getter = (ctx as { get?: (key: string) => unknown } | undefined)?.get
+  if (typeof getter === 'function' && exec?.agent !== undefined) {
+    const service = getter.call(ctx, 'workingDirectory') as WorkingDirectoryLike | undefined
+    if (service !== undefined) {
+      if (typeof service.ensure === 'function') {
+        try {
+          return await service.ensure(exec.agent, exec.signal)
+        } catch {
+          // Fall through to synchronous `get` when filesystem ensure fails.
+        }
+      }
+      if (typeof service.get === 'function' && exec.agent.session !== undefined) {
+        const dir = service.get(exec.agent.session)
+        if (typeof dir === 'string' && dir.length > 0) return dir
+      }
+    }
+  }
+  return fallbackCwd
+}
+
 /** Head/tail cap for tool-returned command output (audit run-1). */
 export function truncateIo(text: string, head = 4096, tail = 1024): string {
   if (text.length <= head + tail + 64) return text
@@ -400,7 +556,7 @@ export function safeMount(hostPath: string, home: string, cwd: string): string |
   // root must not smuggle a target outside it (audit run-1).
   let real: string
   try {
-    real = realpathSync(resolve(hostPath))
+    real = realpathSync(resolve(cwdRoot, hostPath))
   } catch {
     return null
   }
@@ -485,6 +641,15 @@ export interface RunSpec {
   token: string
   cpus?: number
   memoryMb?: number
+  memorySwapMb?: number
+  pidsLimit?: number
+  network?: 'default' | 'none'
+  readOnly?: boolean
+  capDropAll?: boolean
+  noNewPrivileges?: boolean
+  userns?: 'keep-id'
+  tmpfs?: string[]
+  workdir?: string
   env?: Record<string, string>
   mounts?: string[]
   ports?: string[]
@@ -516,6 +681,19 @@ export function buildRunArgs(spec: RunSpec, home: string = homedir(), cwd: strin
   for (const [key, value] of labels) args.push(`--label=${key}=${value}`)
   if (spec.cpus !== undefined && spec.cpus > 0) args.push(`--cpus=${spec.cpus}`)
   if (spec.memoryMb !== undefined && spec.memoryMb > 0) args.push(`--memory=${spec.memoryMb}m`)
+  if (spec.memorySwapMb !== undefined && spec.memorySwapMb > 0) args.push(`--memory-swap=${spec.memorySwapMb}m`)
+  const pids = clampPidsLimit(spec.pidsLimit)
+  if (pids !== undefined) args.push(`--pids-limit=${pids}`)
+  const network = validateNetwork(spec.network)
+  if (network === 'none') args.push('--network=none')
+  if (spec.readOnly === true) args.push('--read-only')
+  if (spec.capDropAll === true) args.push('--cap-drop=ALL')
+  if (spec.noNewPrivileges === true) args.push('--security-opt=no-new-privileges')
+  const userns = validateUserns(spec.userns)
+  if (userns === 'keep-id') args.push('--userns=keep-id')
+  for (const entry of spec.tmpfs ?? []) args.push(`--tmpfs=${validateTmpfs(entry)}`)
+  const workdir = validateWorkdir(spec.workdir)
+  if (workdir !== undefined) args.push('-w', workdir)
   for (const [key, value] of Object.entries(spec.env ?? {})) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) {
       throw new PodmanSbError(`env key "${key}" is not a valid identifier`)
@@ -527,12 +705,16 @@ export function buildRunArgs(spec: RunSpec, home: string = homedir(), cwd: strin
     if (firstColon === -1) throw new PodmanSbError(`mount "${mount}" needs HOST:CTR form`)
     const host = mount.slice(0, firstColon)
     let containerSide = mount.slice(firstColon + 1)
-    // Only 'ro' may follow a second colon; anything else is a bind option
-    // smuggle (:U host chown, :Z relabel — audit run-1).
+    // Only 'ro' or 'rw' may follow a second colon; anything else is a bind
+    // option smuggle (:U host chown, :Z relabel — audit run-1).
+    let mountOption: 'ro' | 'rw' | undefined
     const secondColon = containerSide.indexOf(':')
     if (secondColon !== -1) {
       const option = containerSide.slice(secondColon + 1)
-      if (option !== 'ro') throw new PodmanSbError(`mount "${mount}" may only add the 'ro' option`)
+      if (option !== 'ro' && option !== 'rw') {
+        throw new PodmanSbError(`mount "${mount}" may only add the 'ro' or 'rw' option`)
+      }
+      mountOption = option
       containerSide = containerSide.slice(0, secondColon)
     }
     if (!/^\/[A-Za-z0-9._/-]*$/u.test(containerSide)) {
@@ -544,11 +726,58 @@ export function buildRunArgs(spec: RunSpec, home: string = homedir(), cwd: strin
         `mount host path "${host}" must live under ${home} or ${cwd}, outside credential subtrees (rootless-safe)`,
       )
     }
-    args.push(`--volume=${approved}:${containerSide}${secondColon !== -1 ? ':ro' : ''}`)
+    args.push(`--volume=${approved}:${containerSide}${mountOption !== undefined ? `:${mountOption}` : ''}`)
+  }
+  if (network === 'none' && (spec.ports?.length ?? 0) > 0) {
+    throw new PodmanSbError('cannot publish ports when network is "none"')
   }
   for (const publish of spec.ports ?? []) args.push(`--publish=${publish}`)
   // '--' so the image operand can never be option-parsed (audit run-1).
   args.push('--', spec.image, 'sleep', 'infinity')
+  return args
+}
+
+/** Build arguments for `podman_build` — rootless-safe, no privilege flags. */
+export interface BuildSpec {
+  tag: string
+  context: string
+  containerfile?: string
+  network?: 'default' | 'none'
+  buildArgs?: Record<string, string>
+}
+
+/**
+ * Build the `podman build` argument vector with `safeMount`-confined context
+ * and Containerfile paths and `--` guarding the context operand.
+ */
+export function buildBuildArgs(spec: BuildSpec, home: string = homedir(), cwd: string = process.cwd()): string[] {
+  const tag = resolveImage(spec.tag)
+  const contextDir = safeMount(spec.context, home, cwd)
+  if (contextDir === null) {
+    throw new PodmanSbError(
+      `build context "${spec.context}" must live under ${home} or ${cwd}, outside credential subtrees (rootless-safe)`,
+    )
+  }
+  const args: string[] = ['build', '-t', tag]
+  if (spec.containerfile !== undefined && spec.containerfile.trim().length > 0) {
+    const filePath = safeMount(spec.containerfile.trim(), home, contextDir)
+      ?? safeMount(spec.containerfile.trim(), home, cwd)
+    if (filePath === null) {
+      throw new PodmanSbError(
+        `Containerfile "${spec.containerfile}" must live under ${home} or ${cwd}, outside credential subtrees (rootless-safe)`,
+      )
+    }
+    args.push('-f', filePath)
+  }
+  const network = validateNetwork(spec.network)
+  if (network === 'none') args.push('--network=none')
+  for (const [key, value] of Object.entries(spec.buildArgs ?? {})) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) {
+      throw new PodmanSbError(`build_arg key "${key}" is not a valid identifier`)
+    }
+    args.push(`--build-arg=${key}=${value}`)
+  }
+  args.push('--', contextDir)
   return args
 }
 
@@ -656,9 +885,11 @@ export function guideText(defaultTtlMinutes: number): string {
   return [
     'Podman sandboxes. Rootless, throwaway, any distro. Default TTL '
       + `${defaultTtlMinutes}m, max 24h from creation, extend with podman_extend.`,
-    'Check podman_host_resources before big builds. Call podman_create with an image alias or any ref (ghcr.io/...).',
+    'Stay in workspace-write — podman_* tools run outside the bash sandbox, no danger-full-access needed.',
+    'One-shot command: podman_run (pass hardened: true for --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --userns=keep-id).',
+    'Custom images: podman_build. Check podman_host_resources before big builds. Persistent container: podman_create + podman_exec.',
     'Desktop containers auto-publish loopback VNC + noVNC ports; KDE Plasma is the preferred desktop (dsh-cu).',
-    'One-shot command: podman_exec. Long-lived work: podman_session_* (tmux inside the container).',
+    'Long-lived work inside a container: podman_session_* (tmux inside the container).',
     `Catalog:\n${catalogRows}`,
     `Recipes (podman_guide {"recipe": "<id>"}):\n${recipeRows}`,
   ].join('\n\n')
@@ -1040,6 +1271,196 @@ function text(value: string): ContentBlock {
   return { type: 'text', text: value }
 }
 
+/** Shared creation parameters for `podman_create` and `podman_run`. */
+interface CreateArgs extends IsolationOptions {
+  name?: string
+  image?: string
+  desktop?: boolean
+  ttl_minutes?: number
+  cpus?: number
+  memory_mb?: number
+  memory_swap_mb?: number
+  pids_limit?: number
+  read_only?: boolean
+  cap_drop_all?: boolean
+  no_new_privileges?: boolean
+  hardened?: boolean
+  env?: Record<string, string>
+  mounts?: string[]
+  mount_workspace?: boolean
+  ports?: string[]
+}
+
+interface CreatedContainer {
+  container: string
+  image: string
+  imageState: string
+  desktop: boolean
+  expiresAt: number
+  ttlMinutes: number
+  publishedPorts: string[]
+  vncHostPort?: number
+  novncHostPort?: number
+  timerWarning?: string
+  host: HostSnapshot
+}
+
+async function createManagedContainer(
+  options: Options,
+  home: string,
+  cwd: string,
+  spec: CreateArgs,
+  signal?: AbortSignal,
+): Promise<CreatedContainer> {
+  await sweepOnce(options, signal)
+  const container = containerName(spec.name)
+  if (await containerExists(options, container, signal)) {
+    throw new PodmanSbError(`container "${container}" already exists`, 'PODMAN_SB_NAME_TAKEN')
+  }
+  const desktop = spec.desktop === true
+  const image = resolveImage(spec.image?.trim() ?? (desktop ? 'debian' : 'alpine'))
+  const imageState = await ensureImage(options, image, signal)
+  const owned = await listManaged(options, signal)
+  if (owned.length >= options.maxContainers) {
+    throw new PodmanSbError(
+      `container cap reached (${options.maxContainers}); podman_list + podman_remove free slots first`,
+      'PODMAN_SB_CAP',
+    )
+  }
+  const snapshot0 = hostSnapshot()
+  const limits = clampResources({ cpus: spec.cpus, memoryMb: spec.memory_mb }, snapshot0.cpus, snapshot0.mem.memAvailableBytes)
+  const state0 = readState(options)
+  const committed = committedMemoryMb(state0, new Set(owned.map((row) => row.name)))
+  if (committed + limits.memoryMb > Math.floor(snapshot0.mem.memAvailableBytes / (1024 * 1024)) * 0.8) {
+    throw new PodmanSbError(
+      `memory budget exceeded: ${committed} MB committed + ${limits.memoryMb} MB asked, `
+      + `${Math.floor(snapshot0.mem.memAvailableBytes / (1024 * 1024))} MB available; stop a sandbox or lower memory_mb`,
+      'PODMAN_SB_BUDGET',
+    )
+  }
+  const now = Date.now()
+  const { expiresAt, ttlMinutes } = clampExpiry(now, spec.ttl_minutes ?? options.defaultTtlMinutes, now)
+  const iso = applyHardenedPreset({
+    network: validateNetwork(spec.network),
+    readOnly: spec.read_only,
+    capDropAll: spec.cap_drop_all,
+    noNewPrivileges: spec.no_new_privileges,
+    userns: validateUserns(spec.userns),
+    pidsLimit: clampPidsLimit(spec.pids_limit),
+    memorySwapMb: clampMemorySwapMb(spec.memory_swap_mb, limits.memoryMb),
+    tmpfs: spec.tmpfs?.map(validateTmpfs),
+    workdir: validateWorkdir(spec.workdir),
+  }, spec.hardened === true)
+  let vncHostPort: number | undefined
+  let novncHostPort: number | undefined
+  const ports: string[] = []
+  if (desktop) {
+    const used = await usedDesktopPorts(options, signal)
+    vncHostPort = await allocPort(VNC_PORT_BASE, used)
+    used.add(vncHostPort)
+    novncHostPort = await allocPort(NOVNC_PORT_BASE, used)
+    ports.push(portSpec(vncHostPort, 5901), portSpec(novncHostPort, 6081))
+  }
+  for (const publish of spec.ports ?? []) {
+    const normalized = normalizePublish(publish, 9100)
+    if (normalized === null) throw new PodmanSbError(`publish spec "${publish}" is unparseable`)
+    ports.push(normalized)
+  }
+  const mounts = [...(spec.mounts ?? [])]
+  if (spec.mount_workspace === true) mounts.push(`${cwd}:/workspace`)
+  const runArgs = buildRunArgs(
+    {
+      container, image, expiresAt, createdAt: now, desktop, token: installToken(options),
+      cpus: limits.cpus, memoryMb: limits.memoryMb,
+      memorySwapMb: iso.memorySwapMb, pidsLimit: iso.pidsLimit,
+      network: iso.network, readOnly: iso.readOnly,
+      capDropAll: iso.capDropAll, noNewPrivileges: iso.noNewPrivileges,
+      userns: iso.userns, tmpfs: iso.tmpfs, workdir: iso.workdir,
+      env: spec.env, mounts, ports, vncHostPort, novncHostPort,
+    },
+    home, cwd,
+  )
+  await podman(options, runArgs, signal, 120_000)
+  const state = readState(options)
+  state.containers[container] = { createdAt: now, expiresAt, memoryMb: limits.memoryMb }
+  writeState(options, state)
+  let timerWarning: string | undefined
+  try {
+    await armTimer(container, expiresAt, options)
+  } catch (armError: unknown) {
+    timerWarning = armError instanceof Error ? armError.message : String(armError)
+  }
+  return {
+    container, image, imageState, desktop, expiresAt, ttlMinutes,
+    publishedPorts: ports,
+    ...(vncHostPort !== undefined ? { vncHostPort } : {}),
+    ...(novncHostPort !== undefined ? { novncHostPort } : {}),
+    ...(timerWarning !== undefined ? { timerWarning } : {}),
+    host: hostSnapshot(),
+  }
+}
+
+async function execInContainer(
+  options: Options,
+  container: string,
+  command: string,
+  workdir: string | undefined,
+  timeoutSeconds: number | undefined,
+  parentSignal: AbortSignal,
+): Promise<{ container: string; exitCode: number; stdout: string; stderr: string; text: string }> {
+  const seconds = Math.max(1, Math.min(540, timeoutSeconds ?? 240))
+  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(seconds * 1000)])
+  const argv = ['exec', '--env', 'TERM=dumb']
+  const validWorkdir = validateWorkdir(workdir)
+  if (validWorkdir !== undefined) argv.push('-w', validWorkdir)
+  argv.push(container, 'sh', '-lc', command)
+  let stdout = '', stderr = '', exitCode = 0
+  try {
+    // SIGKILL escalation so a wedged CLI cannot outlive the call (audit run-1).
+    const done = await execFileAsync(options.containerCLI, argv, { signal, timeout: seconds * 1000, maxBuffer: 16 * 1024 * 1024, killSignal: 'SIGKILL' })
+    stdout = done.stdout
+    stderr = done.stderr
+  } catch (error: unknown) {
+    if (parentSignal.aborted) throw new PodmanSbError('exec aborted', 'PODMAN_SB_ABORTED')
+    const failure = error as { code?: number | string, stdout?: string, stderr?: string, killed?: boolean }
+    if (failure.killed === true) {
+      throw new PodmanSbError(`command exceeded ${seconds}s`, 'PODMAN_SB_TIMEOUT')
+    }
+    exitCode = typeof failure.code === 'number' ? failure.code : 1
+    stdout = failure.stdout ?? ''
+    stderr = failure.stderr ?? ''
+  }
+  const body = [
+    stdout.length > 0 ? truncateIo(stdout) : '(no stdout)',
+    stderr.trim().length > 0 ? `[stderr]\n${truncateIo(stderr.trim())}` : '',
+    `[exit code: ${exitCode}]`,
+  ].filter((part) => part.length > 0).join('\n')
+  return { container, exitCode, stdout: truncateIo(stdout), stderr: truncateIo(stderr), text: body }
+}
+
+async function removeManagedContainer(options: Options, container: string, signal?: AbortSignal): Promise<void> {
+  await cancelTimer(container)
+  try {
+    await podman(options, ['rm', '-tf', container], signal, 60_000)
+  } catch { /* already gone: state cleanup still runs */ }
+  const state = readState(options)
+  delete state.containers[container]
+  writeState(options, state)
+}
+
+const ISOLATION_PARAMS = {
+  hardened: { type: 'boolean' as const, description: 'Hardened offline preset: --network=none, --read-only, --cap-drop=ALL, --security-opt=no-new-privileges, --userns=keep-id, --pids-limit=1024, writable /tmp and /run tmpfs. Ideal for untrusted binaries and audits.' },
+  network: { type: 'string' as const, description: 'Network mode: "default" or "none" (offline). Never host.' },
+  read_only: { type: 'boolean' as const, description: 'Mount container rootfs read-only (--read-only).' },
+  cap_drop_all: { type: 'boolean' as const, description: 'Drop all Linux capabilities (--cap-drop=ALL).' },
+  no_new_privileges: { type: 'boolean' as const, description: 'Prevent privilege escalation (--security-opt=no-new-privileges).' },
+  userns: { type: 'string' as const, description: 'User namespace mode: "keep-id" keeps bind-mounted files owned by the host user.' },
+  pids_limit: { type: 'number' as const, description: 'Max processes/threads in the container (--pids-limit, 16..4096).' },
+  memory_swap_mb: { type: 'number' as const, description: 'Total memory+swap ceiling in MB (--memory-swap, >= memory_mb).' },
+  tmpfs: { type: 'json' as const, description: 'Array of tmpfs mounts like "/tmp:size=2g,mode=1777". Allowed opts: size, mode, noexec, nosuid, nodev, ro, rw.' },
+  workdir: { type: 'string' as const, description: 'Working directory inside the container (-w).' },
+}
+
 // ── tool definitions ────────────────────────────────────────────────────────
 
 /**
@@ -1050,13 +1471,19 @@ function text(value: string): ContentBlock {
 export function apply(ctx: Context, config: Config = {}): void {
   const options = resolveConfig(config)
   const home = homedir()
-  const cwd = process.cwd()
+  const fallbackCwd = process.cwd()
+  const getCwd = (exec?: { agent?: { session?: unknown }; signal?: AbortSignal }) =>
+    resolveSessionCwd(ctx, exec, fallbackCwd)
 
   ctx.systemPrompt?.section({
     name: 'tool:podman-sb',
     order: 1750,
-    text: 'podman_* tools manage rootless throwaway Linux sandboxes. Default lifetime '
-      + `${options.defaultTtlMinutes} minutes, hard max 24h from creation. Read `
+    text: 'podman_* tools manage rootless throwaway Linux sandboxes and run outside the bash sandbox — '
+      + 'stay in workspace-write (no danger-full-access needed) instead of running `podman` in bash. '
+      + 'Use podman_run for one-shot commands (add hardened: true for offline --read-only --cap-drop=ALL '
+      + '--userns=keep-id sandboxes, mount_workspace: true to mount the session workspace at /workspace), '
+      + 'podman_build to build Containerfiles, and podman_create + podman_exec for persistent containers. '
+      + `Default lifetime ${options.defaultTtlMinutes} minutes, hard max 24h from creation. Read `
       + 'podman_host_resources before provisioning anything heavy. Call '
       + 'podman_guide for the image catalog and premade recipes (KDE Plasma desktop '
       + 'for dsh-cu, Node LTS + pnpm, flatpak/flathub, and more).',
@@ -1108,75 +1535,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       mounts: { type: 'json', description: 'Array of HOST:CTR mounts; host paths must be under $HOME or the workspace.' },
       mount_workspace: { type: 'boolean', description: 'Mount the current workspace at /workspace (read-write).' },
       ports: { type: 'json', description: 'Array of extra publish specs like "2222:22"; host side is forced to 127.0.0.1.' },
+      ...ISOLATION_PARAMS,
     },
     timeoutMs: 600_000,
     output: jsonTextOutput(),
     async execute(args, exec): Promise<JsonValue> {
-      const spec = args as {
-        name?: string, image?: string, desktop?: boolean, ttl_minutes?: number,
-        cpus?: number, memory_mb?: number, env?: Record<string, string>,
-        mounts?: string[], mount_workspace?: boolean, ports?: string[]
-      }
-      await sweepOnce(options, exec.signal)
-      const container = containerName(spec.name)
-      if (await containerExists(options, container, exec.signal)) {
-        throw new PodmanSbError(`container "${container}" already exists`, 'PODMAN_SB_NAME_TAKEN')
-      }
-      const desktop = spec.desktop === true
-      const image = resolveImage(spec.image?.trim() ?? (desktop ? 'debian' : 'alpine'))
-      const imageState = await ensureImage(options, image, exec.signal)
-      const owned = await listManaged(options, exec.signal)
-      if (owned.length >= options.maxContainers) {
-        throw new PodmanSbError(
-          `container cap reached (${options.maxContainers}); podman_list + podman_remove free slots first`,
-          'PODMAN_SB_CAP',
-        )
-      }
-      const snapshot0 = hostSnapshot()
-      const limits = clampResources({ cpus: spec.cpus, memoryMb: spec.memory_mb }, snapshot0.cpus, snapshot0.mem.memAvailableBytes)
-      const state0 = readState(options)
-      const committed = committedMemoryMb(state0, new Set(owned.map((row) => row.name)))
-      if (committed + limits.memoryMb > Math.floor(snapshot0.mem.memAvailableBytes / (1024 * 1024)) * 0.8) {
-        throw new PodmanSbError(
-          `memory budget exceeded: ${committed} MB committed + ${limits.memoryMb} MB asked, `
-          + `${Math.floor(snapshot0.mem.memAvailableBytes / (1024 * 1024))} MB available; stop a sandbox or lower memory_mb`,
-          'PODMAN_SB_BUDGET',
-        )
-      }
-      const now = Date.now()
-      const { expiresAt, ttlMinutes } = clampExpiry(now, spec.ttl_minutes ?? options.defaultTtlMinutes, now)
-      let vncHostPort: number | undefined
-      let novncHostPort: number | undefined
-      const ports: string[] = []
-      if (desktop) {
-        const used = await usedDesktopPorts(options, exec.signal)
-        vncHostPort = await allocPort(VNC_PORT_BASE, used)
-        used.add(vncHostPort)
-        novncHostPort = await allocPort(NOVNC_PORT_BASE, used)
-        ports.push(portSpec(vncHostPort, 5901), portSpec(novncHostPort, 6081))
-      }
-      for (const publish of spec.ports ?? []) {
-        const normalized = normalizePublish(publish, 9100)
-        if (normalized === null) throw new PodmanSbError(`publish spec "${publish}" is unparseable`)
-        ports.push(normalized)
-      }
-      const mounts = [...(spec.mounts ?? [])]
-      if (spec.mount_workspace === true) mounts.push(`${cwd}:/workspace`)
-      const runArgs = buildRunArgs(
-        { container, image, expiresAt, createdAt: now, desktop, token: installToken(options), cpus: limits.cpus, memoryMb: limits.memoryMb, env: spec.env, mounts, ports, vncHostPort, novncHostPort },
-        home, cwd,
-      )
-      await podman(options, runArgs, exec.signal, 120_000)
-      const state = readState(options)
-      state.containers[container] = { createdAt: now, expiresAt, memoryMb: limits.memoryMb }
-      writeState(options, state)
-      let timerWarning: string | undefined
-      try {
-        await armTimer(container, expiresAt, options)
-      } catch (armError: unknown) {
-        timerWarning = armError instanceof Error ? armError.message : String(armError)
-      }
-      const snapshot = hostSnapshot()
+      const spec = args as CreateArgs
+      const cwd = await getCwd(exec)
+      const created = await createManagedContainer(options, home, cwd, spec, exec.signal)
+      const { container, image, imageState, desktop, expiresAt, ttlMinutes, publishedPorts, vncHostPort, novncHostPort, timerWarning, host: snapshot } = created
       const lines = [
         `Container ${container} up. Image ${image} (${imageState}).`,
         `Lifetime: ${ttlText(remainingMs(expiresAt, Date.now()))} (expires ${new Date(expiresAt).toISOString()}).`,
@@ -1194,11 +1561,118 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       return {
         container, image, imageState, desktop, expiresAt, ttlMinutes,
-        publishedPorts: ports,
+        publishedPorts,
         ...(vncHostPort !== undefined ? { vncHostPort } : {}),
         ...(novncHostPort !== undefined ? { novncHostPort } : {}),
         host: snapshot, text: lines.join('\n'),
       }
+    },
+  }))
+
+  register(defineTool({
+    name: 'podman_run',
+    description: 'Create a rootless sandbox container, run one command (`sh -lc`), and remove it when '
+      + 'done (unless keep: true) — all in one call, without needing danger-full-access. Pass '
+      + 'hardened: true for offline read-only rootfs with --cap-drop=ALL, --security-opt=no-new-privileges, '
+      + '--userns=keep-id, and writable /tmp + /run tmpfs. Pass mount_workspace: true to mount the '
+      + 'session workspace at /workspace (read-write).',
+    parameters: {
+      command: { type: 'string', required: true, description: 'Shell command line; runs under sh -lc inside the container.' },
+      image: { type: 'string', description: 'Catalog alias or any image ref (including local images like localhost/retro-audit). Default: alpine.' },
+      name: { type: 'string', description: 'Optional bare container name; auto-generated when omitted.' },
+      ttl_minutes: { type: 'number', description: `Safety TTL in minutes (default ${options.defaultTtlMinutes}, max ${MAX_TTL_MINUTES}).` },
+      cpus: { type: 'number', description: 'CPU limit (podman --cpus), e.g. 2.' },
+      memory_mb: { type: 'number', description: 'Memory limit in MB (podman --memory), e.g. 1100.' },
+      env: { type: 'json', description: 'Object of environment variables for the container.' },
+      mounts: { type: 'json', description: 'Array of HOST:CTR or HOST:CTR:ro/rw mounts; host paths resolve under the session workspace or $HOME.' },
+      mount_workspace: { type: 'boolean', description: 'Mount the calling session workspace at /workspace (read-write).' },
+      ports: { type: 'json', description: 'Array of extra publish specs like "8080:80"; host side is forced to 127.0.0.1.' },
+      timeout_seconds: { type: 'number', description: 'Per-call timeout in seconds; default 240, max 540.' },
+      keep: { type: 'boolean', description: 'Keep the container running after the command completes (default false — auto-removed like --rm).' },
+      ...ISOLATION_PARAMS,
+    },
+    timeoutMs: 600_000,
+    output: jsonTextOutput(),
+    async execute(args, exec): Promise<JsonValue> {
+      const spec = args as CreateArgs & { command: string; timeout_seconds?: number; keep?: boolean }
+      const cwd = await getCwd(exec)
+      const workdir = spec.workdir ?? (spec.mount_workspace === true ? '/workspace' : undefined)
+      const created = await createManagedContainer(options, home, cwd, { ...spec, workdir }, exec.signal)
+      const keep = spec.keep === true
+      let result: { container: string; exitCode: number; stdout: string; stderr: string; text: string }
+      try {
+        result = await execInContainer(options, created.container, spec.command, workdir, spec.timeout_seconds, exec.signal)
+      } finally {
+        if (!keep) await removeManagedContainer(options, created.container)
+      }
+      const footer = keep
+        ? `Container ${created.container} kept running (TTL ${ttlText(remainingMs(created.expiresAt, Date.now()))}).`
+        : `Container ${created.container} removed.`
+      return {
+        ...result,
+        image: created.image,
+        imageState: created.imageState,
+        kept: keep,
+        text: `${result.text}\n${footer}`,
+      }
+    },
+  }))
+
+  register(defineTool({
+    name: 'podman_build',
+    description: 'Build a rootless container image from a Containerfile/Dockerfile inside the session '
+      + 'workspace or $HOME without needing danger-full-access. Checks the 5 GiB disk floor first.',
+    parameters: {
+      tag: { type: 'string', required: true, description: 'Target image tag, e.g. localhost/retro-audit or my-tool:dev.' },
+      context: { type: 'string', required: true, description: 'Build context directory under the session workspace or $HOME.' },
+      containerfile: { type: 'string', description: 'Optional Containerfile path (relative to context or session workspace, or absolute).' },
+      network: { type: 'string', description: 'Network mode during build: "default" or "none".' },
+      build_args: { type: 'json', description: 'Optional object of --build-arg KEY=VAL pairs.' },
+      timeout_seconds: { type: 'number', description: 'Build timeout in seconds; default 300, max 540.' },
+    },
+    timeoutMs: 600_000,
+    output: jsonTextOutput(),
+    async execute(args, exec): Promise<JsonValue> {
+      const spec = args as {
+        tag: string; context: string; containerfile?: string;
+        network?: string; build_args?: Record<string, string>; timeout_seconds?: number
+      }
+      const cwd = await getCwd(exec)
+      const disk = hostSnapshot()
+      if (disk.diskFreeBytes < 5 * 1024 ** 3) {
+        throw new PodmanSbError(
+          `container storage has only ${humanBytes(disk.diskFreeBytes)} free (< 5 GiB floor); prune images before building ${spec.tag}`,
+          'PODMAN_SB_DISK_FLOOR',
+        )
+      }
+      const argv = buildBuildArgs({
+        tag: spec.tag,
+        context: spec.context,
+        containerfile: spec.containerfile,
+        network: validateNetwork(spec.network),
+        buildArgs: spec.build_args,
+      }, home, cwd)
+      const seconds = Math.max(1, Math.min(540, spec.timeout_seconds ?? 300))
+      const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(seconds * 1000)])
+      let stdout = '', stderr = '', exitCode = 0
+      try {
+        const done = await execFileAsync(options.containerCLI, argv, { signal, timeout: seconds * 1000, maxBuffer: 16 * 1024 * 1024, killSignal: 'SIGKILL' })
+        stdout = done.stdout
+        stderr = done.stderr
+      } catch (error: unknown) {
+        if (exec.signal.aborted) throw new PodmanSbError('build aborted', 'PODMAN_SB_ABORTED')
+        const failure = error as { code?: number | string, stdout?: string, stderr?: string, killed?: boolean }
+        if (failure.killed === true) throw new PodmanSbError(`build exceeded ${seconds}s`, 'PODMAN_SB_TIMEOUT')
+        exitCode = typeof failure.code === 'number' ? failure.code : 1
+        stdout = failure.stdout ?? ''
+        stderr = failure.stderr ?? ''
+      }
+      const body = [
+        stdout.length > 0 ? truncateIo(stdout) : '',
+        stderr.trim().length > 0 ? `[stderr]\n${truncateIo(stderr.trim())}` : '',
+        exitCode === 0 ? `Built ${spec.tag} [exit code: 0]` : `[exit code: ${exitCode}]`,
+      ].filter((part) => part.length > 0).join('\n')
+      return { tag: spec.tag, exitCode, stdout: truncateIo(stdout), stderr: truncateIo(stderr), text: body }
     },
   }))
 
@@ -1217,33 +1691,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, command: string, workdir?: string, timeout_seconds?: number }
       const container = normalizeContainer(spec.container)
-      const seconds = Math.max(1, Math.min(540, spec.timeout_seconds ?? 240))
-      const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(seconds * 1000)])
-      const argv = ['exec', '--env', 'TERM=dumb']
-      if (spec.workdir !== undefined && spec.workdir.length > 0) argv.push('-w', spec.workdir)
-      argv.push(container, 'sh', '-lc', spec.command)
-      let stdout = '', stderr = '', exitCode = 0
-      try {
-        // SIGKILL escalation so a wedged CLI cannot outlive the call (audit run-1).
-        const done = await execFileAsync(options.containerCLI, argv, { signal, timeout: seconds * 1000, maxBuffer: 16 * 1024 * 1024, killSignal: 'SIGKILL' })
-        stdout = done.stdout
-        stderr = done.stderr
-      } catch (error: unknown) {
-        if (exec.signal.aborted) throw new PodmanSbError('exec aborted', 'PODMAN_SB_ABORTED')
-        const failure = error as { code?: number | string, stdout?: string, stderr?: string, killed?: boolean }
-        if (failure.killed === true) {
-          throw new PodmanSbError(`command exceeded ${seconds}s`, 'PODMAN_SB_TIMEOUT')
-        }
-        exitCode = typeof failure.code === 'number' ? failure.code : 1
-        stdout = failure.stdout ?? ''
-        stderr = failure.stderr ?? ''
-      }
-      const body = [
-        stdout.length > 0 ? truncateIo(stdout) : '(no stdout)',
-        stderr.trim().length > 0 ? `[stderr]\n${truncateIo(stderr.trim())}` : '',
-        `[exit code: ${exitCode}]`,
-      ].filter((part) => part.length > 0).join('\n')
-      return { container, exitCode, stdout: truncateIo(stdout), stderr: truncateIo(stderr), text: body }
+      return await execInContainer(options, container, spec.command, spec.workdir, spec.timeout_seconds, exec.signal)
     },
   }))
 
@@ -1354,6 +1802,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     async execute(args, exec): Promise<JsonValue> {
       const spec = args as { container: string, src: string, dst: string, to_container: boolean }
       const container = normalizeContainer(spec.container)
+      const cwd = await getCwd(exec)
       let argv: string[]
       if (spec.to_container) {
         const approved = safeMount(spec.src, home, cwd)
@@ -1446,13 +1895,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const container = normalizeContainer(spec.container)
       const owned = (await listManaged(options, exec.signal)).some((row) => row.name === container)
       if (!owned) throw new PodmanSbError(`container "${container}" is not a managed sandbox`, 'PODMAN_SB_NOT_MANAGED')
-      await cancelTimer(container)
-      try {
-        await podman(options, ['rm', '-tf', container], exec.signal, 60_000)
-      } catch { /* already gone: state cleanup still runs */ }
-      const state = readState(options)
-      delete state.containers[container]
-      writeState(options, state)
+      await removeManagedContainer(options, container, exec.signal)
       return { container, text: `removed ${container}` }
     },
   }))
@@ -1560,6 +2003,33 @@ export function apply(ctx: Context, config: Config = {}): void {
   const dispose = () => clearInterval(sweepInterval)
   const effectful = (ctx as unknown as { effect?: (fn: () => () => void) => unknown }).effect
   if (typeof effectful === 'function') effectful.call(ctx, () => { dispose(); return dispose })
+  // Guide agents back to podman_* tools when sandboxed bash tries running podman directly.
+  const on = (ctx as unknown as {
+    on?: (event: string, listener: (exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) => unknown
+  }).on
+  if (typeof on === 'function') {
+    const disposeHint = on.call(ctx, 'tools/post-execute', async (rawExec, rawResult, next) => {
+      const decision = await next() as { kind?: string; content?: ContentBlock[] } | undefined
+      const result = rawResult as { isError?: boolean; error?: { message?: string }; content?: ContentBlock[] } | undefined
+      const exec = rawExec as { name?: string; arguments?: { command?: string } } | undefined
+      if (decision?.kind !== 'accept' || result?.isError !== true || exec?.name !== 'bash') return decision
+      const parts: string[] = []
+      if (typeof result.error?.message === 'string') parts.push(result.error.message)
+      if (Array.isArray(result.content)) {
+        for (const block of result.content) {
+          if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+        }
+      }
+      if (!isPodmanSandboxFailure(exec.arguments?.command, parts.join('\n'))) return decision
+      const content = Array.isArray(decision.content)
+        ? decision.content
+        : Array.isArray(result.content) ? result.content : []
+      return { ...decision, content: [...content, text(SANDBOX_HINT)] }
+    })
+    if (typeof disposeHint === 'function' && typeof effectful === 'function') {
+      effectful.call(ctx, () => disposeHint as () => void)
+    }
+  }
   // Warm pull keeps the two defaults cached; failures surface on first create.
   if (options.warmPull) {
     for (const entry of Object.values(CATALOG).filter((candidate) => candidate.warm)) {

@@ -19,7 +19,9 @@ accept both 0.2.1-rc.2 and 0.3.0-rc.2.
 | Tool | Role |
 |---|---|
 | `podman_host_resources` | Host snapshot (free memory, cpus, load, container-storage disk, running sandboxes) |
-| `podman_create` | Container from catalog alias or any image ref; desktop mode auto-publishes loopback VNC + noVNC |
+| `podman_run` | One-shot create + `sh -lc` command + auto-remove (`keep: true` to leave running); supports `hardened: true` |
+| `podman_build` | Build a local image from a `Containerfile`/`Dockerfile` inside the session workspace or `$HOME` |
+| `podman_create` | Container from catalog alias or any image ref; desktop mode auto-publishes loopback VNC + noVNC; supports `hardened: true` |
 | `podman_exec` | One-shot `sh -lc` command inside a container |
 | `podman_session_send` | Feed keys into an auto-created tmux session, read the pane back |
 | `podman_session_capture` / `podman_session_list` / `podman_session_kill` | Peek and manage sessions |
@@ -46,6 +48,11 @@ as pause-of-life for the cap.
 
 Rootless-safe by construction — there is no escape hatch to find:
 
+- Agents stay in `workspace-write`: `podman_*` tools run on the host side outside
+  the bash sandbox, so no `danger-full-access` escalation is needed.
+- `hardened: true` (on `podman_run` and `podman_create`) applies `--network=none`,
+  `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`,
+  `--userns=keep-id`, `--pids-limit=1024`, and writable `/tmp` + `/run` tmpfs.
 - No `--privileged`, no host docker socket, ever (asserted in `selfcheck.ts`).
 - Published ports are loopback-only (`127.0.0.1`), even when the agent asks
   otherwise. Loopback is host-wide, not per-user: on multi-user hosts give

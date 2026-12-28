@@ -8,14 +8,23 @@ import semver from 'semver'
 import {
   CATALOG,
   DEFAULT_TTL_MINUTES,
+  HARDENED_PIDS_LIMIT,
+  HARDENED_TMPFS,
   LABEL_MANAGED,
   MAX_TTL_MINUTES,
   PREFIX,
+  SANDBOX_HINT,
+  apply,
+  applyHardenedPreset,
+  buildBuildArgs,
   buildRunArgs,
+  clampMemorySwapMb,
+  clampPidsLimit,
   clampExpiry,
   containerName,
   humanBytes,
   inject,
+  isPodmanSandboxFailure,
   loadRecipe,
   labelNumber,
   name,
@@ -28,9 +37,14 @@ import {
   recipeIndex,
   remainingMs,
   resolveImage,
+  resolveSessionCwd,
   safeMount,
   timerUnitBase,
   ttlText,
+  validateNetwork,
+  validateTmpfs,
+  validateUserns,
+  validateWorkdir,
 } from './index.ts'
 
 // ── plugin identity ─────────────────────────────────────────────────────────
@@ -105,6 +119,7 @@ assert.strictEqual(safeMount(join(home, '.ssh'), home, fixture), null, 'credenti
 assert.strictEqual(safeMount(join(home, '.config/gh/hosts.yml'), home, fixture), null)
 assert.strictEqual(safeMount(join(home, '.gnupg'), home, fixture), null)
 assert.strictEqual(safeMount('/srv/data', home, '/srv'), null, 'cwd root outside $HOME is not allowed')
+assert.strictEqual(safeMount('data', home, fixture), join(fixture, 'data'), 'relative host paths resolve against session cwd')
 
 assert.strictEqual(portSpec(5901, 5901), '127.0.0.1:5901:5901')
 
@@ -137,6 +152,124 @@ assert.throws(() => buildRunArgs({ container: 'dsh-sb-box', image: CATALOG.alpin
 assert.throws(() => buildRunArgs({ container: 'dsh-sb-box', image: CATALOG.alpine.image, expiresAt: now + 30 * 60_000, createdAt: now, desktop: false, mounts: [`${join(fixture, 'data')}:relative`] }, home, cwd))
 const roMount = buildRunArgs({ container: 'dsh-sb-box', image: CATALOG.alpine.image, expiresAt: now + 30 * 60_000, createdAt: now, desktop: false, mounts: [`${join(fixture, 'data')}:/data:ro`] }, home, cwd)
 assert.ok(roMount.includes(`--volume=${join(fixture, 'data')}:/data:ro`))
+const rwMount = buildRunArgs({ container: 'dsh-sb-box', image: CATALOG.alpine.image, expiresAt: now + 30 * 60_000, createdAt: now, desktop: false, mounts: ['data:/out:rw'] }, home, fixture)
+assert.ok(rwMount.includes(`--volume=${join(fixture, 'data')}:/out:rw`))
+
+// hardened isolation preset, tmpfs, workdir, swap, pids, build args
+const hardenedIso = applyHardenedPreset({}, true)
+assert.strictEqual(hardenedIso.network, 'none')
+assert.strictEqual(hardenedIso.readOnly, true)
+assert.strictEqual(hardenedIso.capDropAll, true)
+assert.strictEqual(hardenedIso.noNewPrivileges, true)
+assert.strictEqual(hardenedIso.userns, 'keep-id')
+assert.strictEqual(hardenedIso.pidsLimit, HARDENED_PIDS_LIMIT)
+assert.deepStrictEqual(hardenedIso.tmpfs, [...HARDENED_TMPFS])
+assert.strictEqual(applyHardenedPreset({ pidsLimit: 256 }, true).pidsLimit, 256)
+assert.deepStrictEqual(applyHardenedPreset({}, false), {})
+
+const hardenedArgs = buildRunArgs({
+  container: 'dsh-sb-audit',
+  image: 'localhost/retro-audit',
+  expiresAt: now + 30 * 60_000,
+  createdAt: now,
+  desktop: false,
+  token: 'tok',
+  cpus: 2,
+  memoryMb: 1100,
+  memorySwapMb: clampMemorySwapMb(2200, 1100),
+  workdir: '/out',
+  ...hardenedIso,
+}, home, fixture)
+for (const expected of [
+  '--network=none',
+  '--read-only',
+  '--cap-drop=ALL',
+  '--security-opt=no-new-privileges',
+  '--userns=keep-id',
+  `--pids-limit=${HARDENED_PIDS_LIMIT}`,
+  '--memory-swap=2200m',
+  `--tmpfs=${HARDENED_TMPFS[0]}`,
+  `--tmpfs=${HARDENED_TMPFS[1]}`,
+]) {
+  assert.ok(hardenedArgs.includes(expected), `hardened args missing ${expected}`)
+}
+assert.ok(hardenedArgs.includes('-w') && hardenedArgs[hardenedArgs.indexOf('-w') + 1] === '/out')
+assert.throws(() => buildRunArgs({ container: 'dsh-sb-audit', image: CATALOG.alpine.image, expiresAt: now + 30 * 60_000, createdAt: now, desktop: false, token: 'tok', network: 'none', ports: ['127.0.0.1:8080:80'] }, home, fixture))
+assert.throws(() => validateNetwork('host'))
+assert.throws(() => validateUserns('host'))
+assert.throws(() => validateWorkdir('../etc'))
+assert.throws(() => validateTmpfs('/tmp:exec,suid'))
+assert.throws(() => validateTmpfs('/../tmp'))
+assert.strictEqual(validateTmpfs('/tmp:size=2g,mode=1777'), '/tmp:size=2g,mode=1777')
+assert.strictEqual(clampMemorySwapMb(500, 1100), 1100)
+assert.strictEqual(clampMemorySwapMb(99999, 1100), 4400)
+assert.strictEqual(clampPidsLimit(5), 16)
+assert.strictEqual(clampPidsLimit(99999), 4096)
+
+const buildArgs = buildBuildArgs({
+  tag: 'localhost/retro-audit',
+  context: 'data',
+  network: 'none',
+  buildArgs: { FOO: 'bar' },
+}, home, fixture)
+assert.ok(buildArgs.includes('-t') && buildArgs[buildArgs.indexOf('-t') + 1] === 'localhost/retro-audit')
+assert.ok(buildArgs.includes('--network=none'))
+assert.ok(buildArgs.includes('--build-arg=FOO=bar'))
+assert.strictEqual(buildArgs[buildArgs.indexOf('--') + 1], join(fixture, 'data'))
+assert.throws(() => buildBuildArgs({ tag: 'localhost/bad', context: '/etc' }, home, fixture))
+assert.throws(() => buildBuildArgs({ tag: '-evil', context: 'data' }, home, fixture))
+
+// sandbox failure detection and session cwd resolution
+assert.strictEqual(
+  isPodmanSandboxFailure('podman images', 'Failed to obtain podman configuration: set sticky bit on: chmod /run/user/1000/libpod: read-only file system'),
+  true,
+)
+assert.strictEqual(isPodmanSandboxFailure('ls -la', 'read-only file system'), false)
+assert.strictEqual(isPodmanSandboxFailure('podman inspect nope', 'Error: no such container: nope'), false)
+assert.strictEqual(
+  await resolveSessionCwd(
+    { get: (k: string) => k === 'workingDirectory' ? { ensure: async () => '/tmp/from-ensure' } : undefined },
+    { agent: { session: {} } },
+    '/tmp/fallback',
+  ),
+  '/tmp/from-ensure',
+)
+assert.strictEqual(
+  await resolveSessionCwd(
+    { get: (k: string) => k === 'workingDirectory' ? { get: () => '/tmp/from-get' } : undefined },
+    { agent: { session: {} } },
+    '/tmp/fallback',
+  ),
+  '/tmp/from-get',
+)
+assert.strictEqual(await resolveSessionCwd({}, undefined, '/tmp/fallback'), '/tmp/fallback')
+
+// apply() registers podman_run, podman_build, systemPrompt guidance, and post-execute hint
+const registered = new Map<string, unknown>()
+const promptSections: string[] = []
+const listeners = new Map<string, (exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>>()
+const disposers: Array<() => void> = []
+apply({
+  tools: { register: (def: { name: string }) => registered.set(def.name, def) },
+  systemPrompt: { section: (s: { text: string }) => promptSections.push(s.text) },
+  effect: (fn: () => () => void) => disposers.push(fn()),
+  on: (event: string, fn: (exec: unknown, result: unknown, next: () => Promise<unknown>) => Promise<unknown>) => {
+    listeners.set(event, fn)
+    return () => listeners.delete(event)
+  },
+} as never, { warmPull: false, containerCLI: '/nonexistent/podman-selfcheck', dataDir: join(fixture, 'state') })
+assert.ok(registered.has('podman_run'), 'podman_run must be registered')
+assert.ok(registered.has('podman_build'), 'podman_build must be registered')
+assert.ok(promptSections.some((t) => t.includes('workspace-write') && t.includes('podman_run')))
+const postExec = listeners.get('tools/post-execute')
+assert.ok(postExec, 'tools/post-execute hint listener must be registered')
+const hinted = await postExec(
+  { name: 'bash', arguments: { command: 'podman ps' } },
+  { isError: true, content: [{ type: 'text', text: 'chmod /run/user/1000/libpod: read-only file system' }] },
+  async () => ({ kind: 'accept' }),
+) as { kind: string; content: Array<{ text: string }> }
+assert.ok(hinted.content.some((block) => block.text === SANDBOX_HINT))
+for (const d of disposers) d()
 
 // image refs: never flag-shaped
 assert.throws(() => resolveImage('-secret/x:y'))
@@ -285,5 +418,8 @@ assert.strictEqual(built.humanBytes(2048), '2.0 KiB')
 assert.strictEqual(built.timerUnitBase('dsh-sb-box'), timerUnitBase('dsh-sb-box'))
 assert.strictEqual(built.normalizePsName(['dsh-sb-box']), 'dsh-sb-box')
 assert.strictEqual(built.resolveImage('alpine'), CATALOG.alpine.image)
+assert.strictEqual(built.isPodmanSandboxFailure('podman ps', 'chmod /run/user/1000/libpod: read-only file system'), true)
+assert.strictEqual(typeof built.applyHardenedPreset, 'function')
+assert.strictEqual(typeof built.buildBuildArgs, 'function')
 rmSync(fixture, { recursive: true, force: true })
 console.log('podman-sb selfcheck: ok')
