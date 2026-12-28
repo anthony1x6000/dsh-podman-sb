@@ -323,6 +323,13 @@ export declare function truncateIo(text: string, head?: number, tail?: number): 
 export declare function timerUnitBase(container: string): string;
 export declare function safeMount(hostPath: string, home: string, cwd: string): string | null;
 /**
+ * Validate a host destination path for `podman_cp` (container → host).
+ * Unlike {@link safeMount}, allows a nonexistent leaf file/dir under an
+ * allowed existing ancestor, while still rejecting dangling symlinks, symlink
+ * escapes, and credential subtrees (even when not created yet).
+ */
+export declare function safeCopyDest(hostPath: string, home: string, cwd: string): string | null;
+/**
  * Loopback-only publish spec: desktop containers never expose a LAN port.
  * @param hostPort - host port.
  * @param containerPort - container port.

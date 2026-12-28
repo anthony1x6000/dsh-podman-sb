@@ -64,6 +64,7 @@ import {
   resolveImage,
   resolveImageLastUsedAt,
   resolveSessionCwd,
+  safeCopyDest,
   safeMount,
   shouldNukeDisk,
   sortEvictionCandidates,
@@ -104,6 +105,8 @@ assert.ok(/^[a-z0-9][a-z0-9-]*$/.test(containerName('box').slice(PREFIX.length))
 const autoA = containerName(), autoB = containerName()
 assert.notStrictEqual(autoA, autoB, 'auto names are unique')
 assert.ok(autoA.length <= 63, 'container names stay under podman/systemd limits')
+assert.ok(!autoA.startsWith(`${PREFIX}sb-`), `auto name must not double sb prefix: ${autoA}`)
+assert.match(autoA, /^dsh-sb-[0-9a-f]{8}$/u)
 
 // ── TTL: default 30m, hard cap 24h from creation ────────────────────────────
 assert.strictEqual(DEFAULT_TTL_MINUTES, 30)
@@ -148,6 +151,18 @@ assert.strictEqual(safeMount(join(home, '.config/gh/hosts.yml'), home, fixture),
 assert.strictEqual(safeMount(join(home, '.gnupg'), home, fixture), null)
 assert.strictEqual(safeMount('/srv/data', home, '/srv'), null, 'cwd root outside $HOME is not allowed')
 assert.strictEqual(safeMount('data', home, fixture), join(fixture, 'data'), 'relative host paths resolve against session cwd')
+
+// safeCopyDest allows nonexistent leaf paths under allowed roots while keeping all safety rules.
+assert.strictEqual(safeCopyDest(join(fixture, 'data/new-out.txt'), home, fixture), join(fixture, 'data/new-out.txt'))
+assert.strictEqual(safeCopyDest('data/nested/new-out.txt', home, fixture), join(fixture, 'data/nested/new-out.txt'))
+assert.strictEqual(safeCopyDest(join(fixture, 'data'), home, fixture), join(fixture, 'data'))
+if (process.platform !== 'win32') {
+  assert.strictEqual(safeCopyDest(join(fixture, 'dangling'), home, fixture), null, 'dangling symlink destination is rejected')
+  assert.strictEqual(safeCopyDest(join(fixture, 'etc-link/new.txt'), home, fixture), null, 'symlink escape destination is rejected')
+}
+assert.strictEqual(safeCopyDest(join(home, '.ssh/new_key'), home, fixture), null, 'credential subtree destination is rejected')
+assert.strictEqual(safeCopyDest('/tmp/dsh-sb-outside-new.txt', home, fixture), null, 'destination outside $HOME is rejected')
+assert.strictEqual(safeCopyDest(home, home, fixture), null, 'home root itself is rejected')
 
 assert.strictEqual(portSpec(5901, 5901), '127.0.0.1:5901:5901')
 
@@ -731,7 +746,9 @@ const index = recipeIndex()
 for (const recipe of mandated) {
   const text = loadRecipe(recipe)
   assert.ok(typeof text === 'string' && text.length > 200, `recipe ${recipe} must exist`)
-  assert.ok(index.some((r) => r.id === recipe), `recipe ${recipe} must appear in the index`)
+  const entry = index.find((r) => r.id === recipe)
+  assert.ok(entry !== undefined, `recipe ${recipe} must appear in the index`)
+  assert.notStrictEqual(entry.title, recipe, `recipe ${recipe} index title must be more descriptive than bare id`)
   assert.ok(text.includes('# '), `recipe ${recipe} needs section headers`)
   assert.ok(text.includes('```'), `recipe ${recipe} needs command blocks`)
   assert.ok(!text.includes('--privileged') && !text.includes('docker.sock'), `recipe ${recipe} stays rootless-safe`)
