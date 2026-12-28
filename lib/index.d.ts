@@ -140,6 +140,56 @@ export declare function clampResources(request: {
     cpus: number;
     memoryMb: number;
 };
+/** Clamp optional `--memory-swap` ceiling (MB): at least `memoryMb`, at most 4x memory (capped at 16 GiB). */
+export declare function clampMemorySwapMb(requested: number | undefined, memoryMb: number): number | undefined;
+/** Clamp optional `--pids-limit` to a rootless-safe range. */
+export declare function clampPidsLimit(requested: number | undefined): number | undefined;
+/** Default tmpfs mounts for `hardened: true` containers (needed with `--read-only`). */
+export declare const HARDENED_TMPFS: readonly ["/tmp:size=1g,mode=1777,nosuid,nodev", "/run:size=128m,mode=1777,nosuid,nodev"];
+/** Default `--pids-limit` for `hardened: true` containers. */
+export declare const HARDENED_PIDS_LIMIT = 1024;
+/** Validated isolation options shared by `podman_create` and `podman_run`. */
+export interface IsolationOptions {
+    network?: 'default' | 'none';
+    readOnly?: boolean;
+    capDropAll?: boolean;
+    noNewPrivileges?: boolean;
+    userns?: 'keep-id';
+    pidsLimit?: number;
+    memorySwapMb?: number;
+    tmpfs?: string[];
+    workdir?: string;
+}
+/**
+ * Apply the hardened offline isolation preset (for untrusted binaries, audits,
+ * and sandboxed builds) while keeping any explicit caller overrides.
+ */
+export declare function applyHardenedPreset(opts: IsolationOptions, hardened: boolean): IsolationOptions;
+export declare function validateTmpfs(spec: string): string;
+/** Validate a container-side working directory (`-w`). */
+export declare function validateWorkdir(workdir: string | undefined): string | undefined;
+/** Validate a network mode: only `default` or `none` (never `host` or `container:*`). */
+export declare function validateNetwork(network: string | undefined): 'default' | 'none' | undefined;
+/** Validate a userns mode: only `keep-id` (never `host`). */
+export declare function validateUserns(userns: string | undefined): 'keep-id' | undefined;
+/** Hint appended when sandboxed `bash` fails trying to invoke `podman` directly. */
+export declare const SANDBOX_HINT: string;
+/**
+ * True when a failed `bash` command invoked `podman` and failed with a
+ * sandbox/filesystem confinement error rather than an ordinary container error.
+ */
+export declare function isPodmanSandboxFailure(command: string | undefined, errorText: string): boolean;
+/**
+ * Resolve the calling agent session's workspace root so `mount_workspace`,
+ * relative mounts, `podman_cp`, and `podman_build` follow the session's
+ * checkout instead of the DSH server's startup `process.cwd()`.
+ */
+export declare function resolveSessionCwd(ctx: unknown, exec: {
+    agent?: {
+        session?: unknown;
+    };
+    signal?: AbortSignal;
+} | undefined, fallbackCwd: string): Promise<string>;
 /** Head/tail cap for tool-returned command output (audit run-1). */
 export declare function truncateIo(text: string, head?: number, tail?: number): string;
 /**
@@ -188,6 +238,15 @@ export interface RunSpec {
     token: string;
     cpus?: number;
     memoryMb?: number;
+    memorySwapMb?: number;
+    pidsLimit?: number;
+    network?: 'default' | 'none';
+    readOnly?: boolean;
+    capDropAll?: boolean;
+    noNewPrivileges?: boolean;
+    userns?: 'keep-id';
+    tmpfs?: string[];
+    workdir?: string;
     env?: Record<string, string>;
     mounts?: string[];
     ports?: string[];
@@ -205,6 +264,19 @@ export interface RunSpec {
  * @throws PodmanSbError when a mount leaves the allowed roots.
  */
 export declare function buildRunArgs(spec: RunSpec, home?: string, cwd?: string): string[];
+/** Build arguments for `podman_build` — rootless-safe, no privilege flags. */
+export interface BuildSpec {
+    tag: string;
+    context: string;
+    containerfile?: string;
+    network?: 'default' | 'none';
+    buildArgs?: Record<string, string>;
+}
+/**
+ * Build the `podman build` argument vector with `safeMount`-confined context
+ * and Containerfile paths and `--` guarding the context operand.
+ */
+export declare function buildBuildArgs(spec: BuildSpec, home?: string, cwd?: string): string[];
 /** Host memory facts parsed from `/proc/meminfo` (kB lines to bytes). */
 export interface Meminfo {
     readonly [key: string]: JsonValue;
