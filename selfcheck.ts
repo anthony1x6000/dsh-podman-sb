@@ -401,6 +401,8 @@ assert.strictEqual(loweredNuke.diskEvictPercent, 80, 'thresholds stay ordered wh
 assert.strictEqual(loweredNuke.diskPrunePercent, 80)
 assert.strictEqual(loweredNuke.diskTargetPercent, 80)
 assert.strictEqual(loweredNuke.diskWarnPercent, 80)
+const targetAbovePrune = resolveConfig({ diskPrunePercent: 85, diskEvictPercent: 90, diskTargetPercent: 88 })
+assert.strictEqual(targetAbovePrune.diskTargetPercent, 85, 'diskTargetPercent must not exceed diskPrunePercent')
 assert.strictEqual(resolveConfig({ diskNukePercent: 0 }).diskNukePercent, 95, 'zero disables nothing; falls back to 95')
 assert.strictEqual(resolveConfig({ diskNukePercent: 150 }).diskNukePercent, 95)
 assert.strictEqual(diskUsedPercent(1000, 100), 90)
@@ -627,6 +629,73 @@ await reclaimIfDiskHigh(
 const raceAfter = JSON.parse(readFileSync(raceStatePath, 'utf8')) as { containers: Record<string, unknown> }
 assert.strictEqual('dsh-sb-victim' in raceAfter.containers, false, 'removed container is deleted from state')
 assert.strictEqual('dsh-sb-newcomer' in raceAfter.containers, true, 'concurrently created container survives reclaim state write')
+
+// Tier 1 must spare paused/restarting/created/unknown/omitted states (only exited/stopped/dead are stopped).
+const unknownStateRemoved: string[] = []
+await reclaimIfDiskHigh(
+  resolveConfig({ dataDir: join(fixture, 'reclaim-states') }),
+  undefined,
+  {
+    getDiskUsedPercent: () => 86.0,
+    list: async () => [
+      { name: 'dsh-sb-paused', state: 'paused', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-restarting', state: 'restarting', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-created', state: 'created', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-empty', state: '', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-omitted', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-exited', state: 'exited', createdAt: now, expiresAt: now + 60_000 },
+      { name: 'dsh-sb-stopped', state: 'stopped', createdAt: now, expiresAt: now + 60_000 },
+    ],
+    remove: async (container) => { unknownStateRemoved.push(container); return true },
+    pruneImages: async () => false,
+    pruneBuildCache: async () => false,
+    now: () => now,
+  },
+)
+assert.deepStrictEqual(unknownStateRemoved, ['dsh-sb-exited', 'dsh-sb-stopped'])
+
+// list() failure during reclaim must be surfaced in result.failed, never silently ignored.
+const listFailResult = await reclaimIfDiskHigh(
+  resolveConfig({ dataDir: join(fixture, 'reclaim-list-fail') }),
+  undefined,
+  {
+    getDiskUsedPercent: () => 96.0,
+    list: async () => { throw new Error('storage lock busy') },
+    pruneImages: async () => false,
+    pruneBuildCache: async () => false,
+  },
+)
+assert.strictEqual(listFailResult.failed.length, 1)
+assert.ok(listFailResult.failed[0].error.includes('storage lock busy'))
+
+// statfs error must not crash reclaim.
+const statfsFailResult = await reclaimIfDiskHigh(
+  resolveConfig({ dataDir: join(fixture, 'reclaim-statfs-fail') }),
+  undefined,
+  {
+    getDiskUsedPercent: () => { throw new Error('ENOENT') },
+  },
+)
+assert.strictEqual(statfsFailResult.triggered, false)
+assert.strictEqual(statfsFailResult.tier, 'none')
+
+// Banner handles nuke of stopped-only containers and writesBlocked messaging.
+const stoppedOnlyNukeBanner = formatDiskPurgeBanner({
+  triggered: true,
+  tier: 'nuke',
+  usedPercent: 95.5,
+  afterUsedPercent: 93.0,
+  thresholdPercent: 95,
+  prunedStopped: ['dsh-sb-old'],
+  prunedImages: false,
+  prunedBuildCache: false,
+  removed: ['dsh-sb-old'],
+  failed: [],
+  writesBlocked: true,
+  text: '',
+})
+assert.ok(stoppedOnlyNukeBanner.includes('No live managed containers remained'), 'nuke banner clarifies stopped-only removal')
+assert.ok(stoppedOnlyNukeBanner.includes('Writes remain blocked'), 'banner warns when writes remain blocked')
 
 // ── indefinite image retention, Podman 5.7 tags, and auto last-used tracking ─
 assert.ok(!IMAGE_PRUNE_ARGS.includes('-a') && !IMAGE_PRUNE_ARGS.includes('--all'), 'image prune must keep tagged images indefinitely')
